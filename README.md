@@ -4,9 +4,13 @@ A native desktop video player written in Rust. **mpv** (`libmpv`) does the heavy
 decoding, audio output, subtitles, seeking and timing — while **Rune** draws the entire GPU-rendered
 interface and delivers input.
 
-Video frames are passed from libmpv's software render API (`bgr0`) straight into a Rune
-`NativeSurface` (`Bgrx`), so the picture lives inside the Rune window with glass panels, backdrop
-blur and a cinematic chrome-over-video layout.
+Video stays on the GPU end to end: libmpv decodes with hardware acceleration (VAAPI on Linux) and
+renders through its **OpenGL render API** into an RGBA8 FBO on a surfaceless EGL context. That
+texture is exported as a **dmabuf** and handed zero-copy to Rune's Vulkan `NativeSurface`, so the
+picture lives inside the Rune window with glass panels, backdrop blur and a cinematic
+chrome-over-video layout. If dmabuf export/import is unavailable, frames are read back once per
+frame; if EGL/OpenGL cannot start, the player falls back to libmpv's software render API. The active
+path is shown in the Settings panel.
 
 ## Features
 
@@ -15,7 +19,8 @@ blur and a cinematic chrome-over-video layout.
 - **Playback speed** panel: `0.5x · 0.75x · 1x · 1.25x · 1.5x · 2x`.
 - **Audio and subtitles** panel: pick audio tracks, toggle subtitles/off, auto-sync, subtitle scale,
   and load external subtitle files (`.srt`, `.vtt`, `.ass`, …).
-- **Settings** panel: quality (render budget 480p/720p/1080p), picture fit (`Fit` / `Fill` / `Stretch`),
+- **Settings** panel: quality (Native default with no render cap, plus 1080p / 720p / 480p caps for
+  low-power machines), picture fit (`Fit` / `Fill` / `Stretch`),
   sound, loop, fullscreen, and open media.
 - Drag and drop files onto the window to play them; native open-file dialog (`O` / `Ctrl+O`).
 - Audio-only files get an ambient artwork stage; loading shows a warm "Starting playback" splash.
@@ -36,7 +41,9 @@ tar -xzf /tmp/rsmpv-dl/rsmpv-linux-x64.tar.gz -C /tmp/rsmpv-dl
 associations) to `~/.local/share/applications/rsmpv.desktop`.
 
 Runtime requirements: `libmpv` (e.g. `libmpv2` / `libmpv.so.2`), a Vulkan-capable GPU driver, and a
-Wayland (or X11) session.
+Wayland (or X11) session. For the zero-copy GPU path, Mesa EGL with `EGL_MESA_image_dma_buf_export`
+and a DRM render node (`/dev/dri/renderD128`, needed for direct VAAPI decode/import) are used when
+present; the player still works without them via GPU readback or the software fallback.
 
 ## Build from source
 
@@ -77,7 +84,7 @@ rsmpv video.mp4       # start playing a file
 
 ## Layout
 
-- `src/main.rs` — the whole player: libmpv software-render worker, event watcher, app state,
+- `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
   Lucide icon set, view tree (top bar, transport/scrub bar, glass panels), and headless preview
   scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`).
 - `packaging/` — desktop entry and app icon.
@@ -88,5 +95,8 @@ rsmpv video.mp4       # start playing a file
 
 - Rune is pinned to git revision `5829e585e00e5fc57e385350ac45af458e11abe5` with the
   `native-file-dialog` feature enabled (XDG portal file chooser on Linux).
-- The software render context must exist before a file is opened; `state()` waits for the render
-  worker handshake before calling `loadfile` so mpv always configures video output.
+- The render context must exist before a file is opened; `state()` waits for the render worker
+  handshake before calling `loadfile` so mpv always configures video output.
+- Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path,
+  `RSMPV_NO_DMABUF=1` forces GPU readback, and `RSMPV_SOFTWARE_RENDER=1` forces the software
+  renderer.

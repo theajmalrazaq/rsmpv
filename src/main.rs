@@ -3,9 +3,11 @@
 //! * **mpv** (via `libmpv`) does the heavy lifting: demuxing, decoding, audio output,
 //!   subtitles, seeking and timing.
 //! * **Rune** draws the entire interface (GPU-rendered) and delivers input.
-//! * The bridge is libmpv's *software render API*: a worker thread asks mpv to render each
-//!   video frame into a `bgr0` buffer, copies it into a Rune [`NativeSurface`], and Rune
-//!   uploads/display it in the UI tree. The UI thread talks to mpv through the client API.
+//! * The render bridge prefers mpv's OpenGL render API on a surfaceless EGL context: each frame
+//!   is rendered on the GPU into an FBO texture, exported as a dmabuf, and handed zero-copy to
+//!   Rune's Vulkan [`NativeSurface`]. If dmabuf is unavailable the frame is read back once per
+//!   frame; if EGL/OpenGL cannot start, libmpv's software render API is used instead. The UI
+//!   thread talks to mpv through the client API.
 //!
 //! Run it with a file:
 //! ```text
@@ -16,10 +18,10 @@
 use libmpv2::Mpv;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
 use rune::{
-    App, AppSpec, BackdropBlur, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Key,
-    KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker, col, el, icon, row, text,
+    col, el, icon, row, text, App, AppSpec, BackdropBlur, Color, Cursor, Cx, Drag, El,
+    FileDialogOptions, Icon, Key, KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker,
 };
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -50,9 +52,24 @@ const PANEL_RADIUS: f32 = 22.0;
 const PANEL_RIGHT: f32 = 26.0;
 const PANEL_BOTTOM: f32 = 158.0;
 
-const APP_BG: Color = Color { r: 0.02, g: 0.022, b: 0.028, a: 1.0 };
-const DARK_INK: Color = Color { r: 0.035, g: 0.04, b: 0.055, a: 1.0 };
-const ERROR_RED: Color = Color { r: 0.95, g: 0.45, b: 0.42, a: 1.0 };
+const APP_BG: Color = Color {
+    r: 0.02,
+    g: 0.022,
+    b: 0.028,
+    a: 1.0,
+};
+const DARK_INK: Color = Color {
+    r: 0.035,
+    g: 0.04,
+    b: 0.055,
+    a: 1.0,
+};
+const ERROR_RED: Color = Color {
+    r: 0.95,
+    g: 0.45,
+    b: 0.42,
+    a: 1.0,
+};
 
 const DISPLAY: TextStyle = TextStyle::new(29.0, 750.0);
 const BRAND_STYLE: TextStyle = TextStyle::new(19.0, 800.0);
@@ -139,7 +156,11 @@ mod icons {
         };
     }
 
-    lucide_solid!(PLAY_SOLID, "lucide-play-solid", r#"<path d="m6 3 14 9-14 9V3Z"/>"#);
+    lucide_solid!(
+        PLAY_SOLID,
+        "lucide-play-solid",
+        r#"<path d="m6 3 14 9-14 9V3Z"/>"#
+    );
     lucide_solid!(
         PAUSE_SOLID,
         "lucide-pause-solid",
@@ -251,11 +272,7 @@ mod icons {
         "lucide-type",
         r#"<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/>"#
     );
-    lucide!(
-        CHECK,
-        "lucide-check",
-        r#"<path d="M20 6 9 17l-5-5"/>"#
-    );
+    lucide!(CHECK, "lucide-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
     lucide!(
         MONITOR,
         "lucide-monitor",
@@ -279,8 +296,34 @@ mod icons {
 }
 
 // ---------------------------------------------------------------------------------------------
-// mpv software renderer worker
+// mpv render worker
+//
+// Preferred path on Linux: mpv's OpenGL render API renders each frame on the GPU into an FBO
+// texture on a surfaceless EGL context. That texture is exported as a dmabuf and handed straight
+// to Rune's Vulkan renderer through `NativeSurface::push_dmabuf`, so the decoded frame never
+// touches the CPU. Hardware decoding gets the render node so VAAPI/DRM interop can stay on the
+// GPU as well.
+//
+// If the dmabuf export or import is unavailable, the same GL render target is read back once per
+// frame (`glReadPixels`) into a pooled buffer. If EGL/OpenGL cannot be initialized at all, the
+// worker falls back to libmpv's software render API, rendering directly into pooled/aligned
+// buffers.
 // ---------------------------------------------------------------------------------------------
+
+/// Shared render-path status for the UI: starting, GPU dmabuf, GPU readback, or software.
+const MODE_STARTING: u8 = 0;
+const MODE_GPU_DMABUF: u8 = 1;
+const MODE_GPU_READBACK: u8 = 2;
+const MODE_SOFTWARE: u8 = 3;
+
+fn mode_label(mode: u8) -> &'static str {
+    match mode {
+        MODE_GPU_DMABUF => "GPU dmabuf",
+        MODE_GPU_READBACK => "GPU readback",
+        MODE_SOFTWARE => "Software",
+        _ => "Starting",
+    }
+}
 
 /// A tiny mutex+condvar used to wake the render thread from mpv's update callback.
 struct Wake {
@@ -290,7 +333,10 @@ struct Wake {
 
 impl Wake {
     fn new() -> Arc<Self> {
-        Arc::new(Self { pending: Mutex::new(false), cv: Condvar::new() })
+        Arc::new(Self {
+            pending: Mutex::new(false),
+            cv: Condvar::new(),
+        })
     }
 
     fn notify(&self) {
@@ -325,8 +371,12 @@ struct AlignedBuf {
 impl AlignedBuf {
     fn new(len: usize) -> Self {
         let layout = Layout::from_size_align(len.max(64), 64).expect("valid aligned layout");
-        let ptr = unsafe { alloc_zeroed(layout) };
-        assert!(!ptr.is_null(), "out of memory allocating video render buffer");
+        // Every byte is written by mpv before it is read, so no zeroing is needed.
+        let ptr = unsafe { alloc(layout) };
+        assert!(
+            !ptr.is_null(),
+            "out of memory allocating video render buffer"
+        );
         Self { ptr, layout }
     }
 }
@@ -355,11 +405,12 @@ impl PlanePool {
         }
         Vec::with_capacity(len)
     }
-}
 
-impl PlaneRecycler for PlanePool {
-    fn recycle(&self, mut planes: [Vec<u8>; 2]) {
-        let buf = std::mem::take(&mut planes[0]);
+    fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if free.len() < 8 {
             free.push(buf);
@@ -367,7 +418,14 @@ impl PlaneRecycler for PlanePool {
     }
 }
 
-/// Signals when the software render context is live (or failed to come up).
+impl PlaneRecycler for PlanePool {
+    fn recycle(&self, mut planes: [Vec<u8>; 2]) {
+        let buf = std::mem::take(&mut planes[0]);
+        self.put(buf);
+    }
+}
+
+/// Signals when the render context is live (or failed to come up).
 type RenderReady = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
 
 struct RenderWorker {
@@ -416,16 +474,26 @@ fn row_stride(width: u32) -> usize {
     (bytes + 63) & !63
 }
 
-/// Fit the video dimensions into the render budget, keeping the aspect ratio and even sizes.
+/// Fit the video dimensions into a resolution cap, keeping the aspect ratio and even sizes.
 fn fit_render_size(dw: u32, dh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let dw = dw.max(2) as f64;
     let dh = dh.max(2) as f64;
-    let scale = (max_w as f64 / dw)
-        .min(max_h as f64 / dh)
-        .min(1.0);
+    let scale = (max_w as f64 / dw).min(max_h as f64 / dh).min(1.0);
     let w = (((dw * scale).round() as u32).max(2)) & !1;
     let h = (((dh * scale).round() as u32).max(2)) & !1;
     (w, h)
+}
+
+/// Render resolution for a quality preset. Preset 0 ("Native") has no cap at all: video is
+/// rendered at its full display resolution.
+fn render_size(dw: u32, dh: u32, quality: u8) -> (u32, u32) {
+    let (max_w, max_h) = match quality {
+        1 => (1920u32, 1080u32),
+        2 => (1280u32, 720u32),
+        3 => (854u32, 480u32),
+        _ => return (dw.max(2), dh.max(2)),
+    };
+    fit_render_size(dw, dh, max_w, max_h)
 }
 
 fn signal_ready(ready: &RenderReady, result: Result<(), String>) {
@@ -435,6 +503,11 @@ fn signal_ready(ready: &RenderReady, result: Result<(), String>) {
         *slot = Some(result);
         cv.notify_all();
     }
+}
+
+fn render_ready_signaled(ready: &RenderReady) -> bool {
+    let (lock, _) = &**ready;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Blocks until the render worker has created its render context (or failed / timed out).
@@ -457,6 +530,7 @@ fn spawn_render_worker(
     surface: NativeSurface,
     errors: Arc<Mutex<Option<String>>>,
     budget: Arc<AtomicU8>,
+    render_mode: Arc<AtomicU8>,
 ) -> RenderWorker {
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Wake::new();
@@ -471,7 +545,40 @@ fn spawn_render_worker(
     let join = thread::Builder::new()
         .name("rune-mpv-render".into())
         .spawn(move || {
-            let result = render_loop(
+            #[cfg(target_os = "linux")]
+            let result = {
+                let res = if std::env::var_os("RSMPV_SOFTWARE_RENDER").is_some() {
+                    Err("software renderer requested".to_string())
+                } else {
+                    gpu::render_loop_gpu(
+                        &mpv,
+                        &surface,
+                        &thread_wake,
+                        &thread_stop,
+                        &pool,
+                        &budget,
+                        &thread_ready,
+                        &render_mode,
+                    )
+                };
+                if res.is_err() && !render_ready_signaled(&thread_ready) {
+                    // EGL/OpenGL could not be brought up: use mpv's software renderer.
+                    render_loop_sw(
+                        &mpv,
+                        &surface,
+                        &thread_wake,
+                        &thread_stop,
+                        &pool,
+                        &budget,
+                        &thread_ready,
+                        &render_mode,
+                    )
+                } else {
+                    res
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let result = render_loop_sw(
                 &mpv,
                 &surface,
                 &thread_wake,
@@ -479,6 +586,7 @@ fn spawn_render_worker(
                 &pool,
                 &budget,
                 &thread_ready,
+                &render_mode,
             );
             signal_ready(&thread_ready, Err("render loop stopped".into()));
             if let Err(e) = result {
@@ -487,10 +595,46 @@ fn spawn_render_worker(
         })
         .ok();
 
-    RenderWorker { stop, wake, join, ready }
+    RenderWorker {
+        stop,
+        wake,
+        join,
+        ready,
+    }
 }
 
-fn render_loop(
+unsafe fn render_sw_into(
+    rc: *mut libmpv2_sys::mpv_render_context,
+    w: u32,
+    h: u32,
+    stride: usize,
+    ptr: *mut c_void,
+) -> i32 {
+    use libmpv2_sys as sys;
+    let mut size: [i32; 2] = [w as i32, h as i32];
+    let mut format = *b"bgr0\0";
+    let mut sw_stride: usize = stride;
+    let mut render_params = [
+        render_param(
+            sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
+            size.as_mut_ptr() as *mut c_void,
+        ),
+        render_param(
+            sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
+            format.as_mut_ptr() as *mut c_void,
+        ),
+        render_param(
+            sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
+            &mut sw_stride as *mut usize as *mut c_void,
+        ),
+        render_param(sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER, ptr),
+        render_param(0, ptr::null_mut()),
+    ];
+    unsafe { sys::mpv_render_context_render(rc, render_params.as_mut_ptr()) }
+}
+
+/// libmpv's software render API fallback (when EGL/OpenGL is unavailable).
+fn render_loop_sw(
     mpv: &Arc<Mpv>,
     surface: &NativeSurface,
     wake: &Arc<Wake>,
@@ -498,6 +642,7 @@ fn render_loop(
     pool: &Arc<PlanePool>,
     budget: &Arc<AtomicU8>,
     ready: &RenderReady,
+    render_mode: &Arc<AtomicU8>,
 ) -> Result<(), String> {
     use libmpv2_sys as sys;
 
@@ -536,6 +681,7 @@ fn render_loop(
     // The player must not open a file before the render context exists: with `vo=libmpv`
     // mpv decides at load time whether a video output is available, and without the context
     // already in place it silently falls back to audio-only playback.
+    render_mode.store(MODE_SOFTWARE, Ordering::Release);
     signal_ready(ready, Ok(()));
 
     let mut scratch: Option<AlignedBuf> = None;
@@ -567,67 +713,68 @@ fn render_loop(
         if dw <= 0 || dh <= 0 {
             continue;
         }
-        let (max_w, max_h) = match budget.load(Ordering::Relaxed) {
-            1 => (1920u32, 1080u32),
-            2 => (854u32, 480u32),
-            _ => (1280u32, 720u32),
-        };
-        let (w, h) = fit_render_size(dw as u32, dh as u32, max_w, max_h);
+        let (w, h) = render_size(dw as u32, dh as u32, budget.load(Ordering::Relaxed));
 
-        if scratch_size != (w, h) || scratch.is_none() {
-            scratch = Some(AlignedBuf::new(row_stride(w) * h as usize));
-            scratch_size = (w, h);
-        }
-        let buf = scratch.as_ref().expect("render buffer allocated above");
         let stride = row_stride(w);
-
-        let mut size: [i32; 2] = [w as i32, h as i32];
-        let mut format = *b"bgr0\0";
-        let mut sw_stride: usize = stride;
-        let sw_ptr: *mut c_void = buf.ptr as *mut c_void;
-
-        let mut render_params = [
-            render_param(
-                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
-                size.as_mut_ptr() as *mut c_void,
-            ),
-            render_param(
-                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
-                format.as_mut_ptr() as *mut c_void,
-            ),
-            render_param(
-                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
-                &mut sw_stride as *mut usize as *mut c_void,
-            ),
-            render_param(
-                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER,
-                sw_ptr,
-            ),
-            render_param(0, ptr::null_mut()),
-        ];
-
-        let render_err = unsafe { sys::mpv_render_context_render(rc, render_params.as_mut_ptr()) };
-        if render_err < 0 {
-            // E.g. the file was closed between update and render. Try again on the next frame.
-            continue;
-        }
-
-        // Copy the padded rows into a tightly packed, pooled buffer.
-        // mpv writes "bgr0" = [B, G, R, 0] bytes; Rune's Bgrx treats the 4th byte as opaque X.
         let row_bytes = w as usize * 4;
         let total = row_bytes * h as usize;
-        let mut out = pool.take(total);
-        out.resize(total, 0);
-        for y in 0..h as usize {
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    buf.ptr.add(y * stride),
-                    out.as_mut_ptr().add(y * row_bytes),
-                    row_bytes,
-                );
+        let padded = stride * h as usize;
+        if scratch_size != (w, h) {
+            scratch = None;
+            scratch_size = (w, h);
+        }
+
+        // mpv wants 64-byte aligned stride and pointer for its fast paths. Stride is always a
+        // multiple of 64; pooled large buffers are usually page-aligned too, so in the common
+        // case mpv renders straight into the pooled Vec with no copy and no zero-fill.
+        let mut out = pool.take(padded);
+        let aligned = (out.as_ptr() as usize) & 63 == 0;
+        let mut pushed = false;
+
+        if aligned {
+            let render_err =
+                unsafe { render_sw_into(rc, w, h, stride, out.as_mut_ptr() as *mut c_void) };
+            if render_err >= 0 {
+                // SAFETY: mpv overwrote the full `stride * h` region before returning success.
+                unsafe { out.set_len(padded) };
+                if stride != row_bytes {
+                    for y in 1..h as usize {
+                        out.copy_within(y * stride..y * stride + row_bytes, y * row_bytes);
+                    }
+                    // SAFETY: rows now occupy the exact tightly packed prefix.
+                    unsafe { out.set_len(total) };
+                }
+                pushed = true;
+            }
+        } else {
+            if scratch.is_none() {
+                scratch = Some(AlignedBuf::new(padded));
+            }
+            let scratch_ref = scratch.as_ref().expect("scratch allocated above");
+            let render_err =
+                unsafe { render_sw_into(rc, w, h, stride, scratch_ref.ptr as *mut c_void) };
+            if render_err >= 0 {
+                // SAFETY: the copy below initializes every byte of the tightly packed buffer.
+                unsafe { out.set_len(total) };
+                for y in 0..h as usize {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            scratch_ref.ptr.add(y * stride),
+                            out.as_mut_ptr().add(y * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+                pushed = true;
             }
         }
 
+        if !pushed {
+            pool.put(out);
+            continue;
+        }
+
+        // mpv writes "bgr0" = [B, G, R, 0] bytes; Rune's Bgrx treats the 4th byte as opaque X.
         frame_id = frame_id.wrapping_add(1);
         let frame = ByteFrame {
             width: w,
@@ -639,8 +786,6 @@ fn render_loop(
         // If the surface is gone or rejects the frame, the recycler returns the buffer to the pool.
         let recycler: Arc<dyn PlaneRecycler> = pool.clone();
         let _ = surface.push_bytes_with_recycler(frame, frame_id, recycler);
-
-        // Optional timing hint for mpv; harmless for the software renderer.
         unsafe { sys::mpv_render_context_report_swap(rc) };
     }
 
@@ -650,6 +795,916 @@ fn render_loop(
     }
     drop(client);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU (OpenGL render API + dmabuf) path
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod gpu {
+    use super::*;
+    use libc::{c_char, c_int, c_void};
+    use rune::native_surface::linux::{self, Dmabuf, DmabufBuffer, DmabufPlane};
+    use rune::native_surface::Orient;
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DD;
+    const EGL_OPENGL_API: u32 = 0x30A2;
+    const EGL_SURFACE_TYPE: i32 = 0x3033;
+    const EGL_PBUFFER_BIT: i32 = 0x0001;
+    const EGL_RENDERABLE_TYPE: i32 = 0x3040;
+    const EGL_OPENGL_BIT: i32 = 0x0008;
+    const EGL_NONE: i32 = 0x3038;
+    const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
+    const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30FB;
+    const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
+    const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x0001;
+    const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
+
+    const GL_TEXTURE_2D: u32 = 0x0DE1;
+    const GL_RGBA8: i32 = 0x8058;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    const GL_LINEAR: i32 = 0x2601;
+    const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+    const GL_FRAMEBUFFER: u32 = 0x8D40;
+    const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+    const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+    const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+
+    /// Number of dmabuf-backed textures cycled through. Rune keeps the displayed direct-imported
+    /// frame alive until it is replaced, so a few buffers in rotation avoid overwriting one that
+    /// is still being sampled.
+    const DMABUF_SLOTS: usize = 3;
+
+    type EglGetProcAddress = unsafe extern "system" fn(*const c_char) -> *const c_void;
+    type EglGetPlatformDisplay =
+        unsafe extern "system" fn(u32, *mut c_void, *const i32) -> *mut c_void;
+    type EglGetDisplay = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+    type EglInitialize = unsafe extern "system" fn(*mut c_void, *mut i32, *mut i32) -> u32;
+    type EglBindApi = unsafe extern "system" fn(u32) -> u32;
+    type EglChooseConfig =
+        unsafe extern "system" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> u32;
+    type EglCreateContext =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const i32) -> *mut c_void;
+    type EglMakeCurrent =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
+    type EglDestroyContext = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+    type EglTerminate = unsafe extern "system" fn(*mut c_void) -> u32;
+    type EglCreateImage = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *const i32,
+    ) -> *mut c_void;
+    type EglDestroyImage = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+    type EglExportQuery =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut u64) -> u32;
+    type EglExportImage =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut i32) -> u32;
+
+    type GlGen = unsafe extern "system" fn(i32, *mut u32);
+    type GlBindTexture = unsafe extern "system" fn(u32, u32);
+    type GlTexImage2D =
+        unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+    type GlTexParameteri = unsafe extern "system" fn(u32, u32, i32);
+    type GlDeleteTextures = unsafe extern "system" fn(i32, *const u32);
+    type GlBindFramebuffer = unsafe extern "system" fn(u32, u32);
+    type GlFramebufferTexture2D = unsafe extern "system" fn(u32, u32, u32, u32, i32);
+    type GlDeleteFramebuffers = unsafe extern "system" fn(i32, *const u32);
+    type GlCheckFramebufferStatus = unsafe extern "system" fn(u32) -> u32;
+    type GlFinish = unsafe extern "system" fn();
+    type GlReadPixels = unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    type GlPixelStorei = unsafe extern "system" fn(u32, i32);
+
+    struct GlFns {
+        gen_textures: GlGen,
+        bind_texture: GlBindTexture,
+        tex_image2d: GlTexImage2D,
+        tex_parameteri: GlTexParameteri,
+        delete_textures: GlDeleteTextures,
+        gen_framebuffers: GlGen,
+        bind_framebuffer: GlBindFramebuffer,
+        framebuffer_texture2d: GlFramebufferTexture2D,
+        delete_framebuffers: GlDeleteFramebuffers,
+        check_framebuffer_status: GlCheckFramebufferStatus,
+        finish: GlFinish,
+        read_pixels: GlReadPixels,
+        pixel_storei: GlPixelStorei,
+    }
+
+    struct ExportFns {
+        create_image: EglCreateImage,
+        destroy_image: EglDestroyImage,
+        export_query: EglExportQuery,
+        export_image: EglExportImage,
+    }
+
+    struct ProcAddr {
+        get_proc_address: EglGetProcAddress,
+    }
+
+    struct GlEnv {
+        dpy: *mut c_void,
+        ctx: *mut c_void,
+        get_proc_address: EglGetProcAddress,
+        make_current: EglMakeCurrent,
+        destroy_context: EglDestroyContext,
+        terminate: EglTerminate,
+        gl: GlFns,
+        export: Option<ExportFns>,
+    }
+
+    impl Drop for GlEnv {
+        fn drop(&mut self) {
+            unsafe {
+                (self.make_current)(self.dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                if !self.ctx.is_null() {
+                    (self.destroy_context)(self.dpy, self.ctx);
+                }
+                if !self.dpy.is_null() {
+                    (self.terminate)(self.dpy);
+                }
+            }
+        }
+    }
+
+    struct GlTarget {
+        texture: u32,
+        fbo: u32,
+    }
+
+    struct Exported {
+        fourcc: u32,
+        modifier: u64,
+        fd: OwnedFd,
+        stride: u32,
+        offset: u32,
+    }
+
+    struct DmabufSlot {
+        target: GlTarget,
+        buffer: Arc<DmabufBuffer>,
+    }
+
+    unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        let p = unsafe { libc::dlsym(lib, name.as_ptr() as *const c_char) };
+        if p.is_null() {
+            return None;
+        }
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
+    }
+
+    unsafe fn gpa_fn<T: Copy>(gpa: EglGetProcAddress, name: &str) -> Option<T> {
+        let c = CString::new(name).ok()?;
+        let p = unsafe { gpa(c.as_ptr()) };
+        if p.is_null() {
+            return None;
+        }
+        Some(unsafe { std::mem::transmute_copy::<*const c_void, T>(&p) })
+    }
+
+    fn load_gl(gpa: EglGetProcAddress) -> Result<GlFns, String> {
+        macro_rules! req {
+            ($name:literal) => {
+                unsafe { gpa_fn(gpa, $name) }
+                    .ok_or_else(|| format!("missing GL function {}", $name))?
+            };
+        }
+        Ok(GlFns {
+            gen_textures: req!("glGenTextures"),
+            bind_texture: req!("glBindTexture"),
+            tex_image2d: req!("glTexImage2D"),
+            tex_parameteri: req!("glTexParameteri"),
+            delete_textures: req!("glDeleteTextures"),
+            gen_framebuffers: req!("glGenFramebuffers"),
+            bind_framebuffer: req!("glBindFramebuffer"),
+            framebuffer_texture2d: req!("glFramebufferTexture2D"),
+            delete_framebuffers: req!("glDeleteFramebuffers"),
+            check_framebuffer_status: req!("glCheckFramebufferStatus"),
+            finish: req!("glFinish"),
+            read_pixels: req!("glReadPixels"),
+            pixel_storei: req!("glPixelStorei"),
+        })
+    }
+
+    fn load_export(gpa: EglGetProcAddress) -> Option<ExportFns> {
+        unsafe {
+            Some(ExportFns {
+                create_image: gpa_fn(gpa, "eglCreateImageKHR")?,
+                destroy_image: gpa_fn(gpa, "eglDestroyImageKHR")?,
+                export_query: gpa_fn(gpa, "eglExportDMABUFImageQueryMESA")?,
+                export_image: gpa_fn(gpa, "eglExportDMABUFImageMESA")?,
+            })
+        }
+    }
+
+    impl GlEnv {
+        fn new() -> Result<Self, String> {
+            unsafe {
+                let lib = libc::dlopen(
+                    b"libEGL.so.1\0".as_ptr() as *const c_char,
+                    libc::RTLD_NOW | libc::RTLD_GLOBAL,
+                );
+                if lib.is_null() {
+                    return Err("libEGL.so.1 is not available".into());
+                }
+                let get_proc_address: EglGetProcAddress =
+                    load_sym(lib, b"eglGetProcAddress\0").ok_or("missing eglGetProcAddress")?;
+                let initialize: EglInitialize =
+                    load_sym(lib, b"eglInitialize\0").ok_or("missing eglInitialize")?;
+                let bind_api: EglBindApi =
+                    load_sym(lib, b"eglBindAPI\0").ok_or("missing eglBindAPI")?;
+                let choose_config: EglChooseConfig =
+                    load_sym(lib, b"eglChooseConfig\0").ok_or("missing eglChooseConfig")?;
+                let create_context: EglCreateContext =
+                    load_sym(lib, b"eglCreateContext\0").ok_or("missing eglCreateContext")?;
+                let make_current: EglMakeCurrent =
+                    load_sym(lib, b"eglMakeCurrent\0").ok_or("missing eglMakeCurrent")?;
+                let destroy_context: EglDestroyContext =
+                    load_sym(lib, b"eglDestroyContext\0").ok_or("missing eglDestroyContext")?;
+                let terminate: EglTerminate =
+                    load_sym(lib, b"eglTerminate\0").ok_or("missing eglTerminate")?;
+                let get_display: Option<EglGetDisplay> = load_sym(lib, b"eglGetDisplay\0");
+
+                let gpd: Option<EglGetPlatformDisplay> = {
+                    let c = CString::new("eglGetPlatformDisplayEXT").unwrap();
+                    let p = get_proc_address(c.as_ptr());
+                    if p.is_null() {
+                        load_sym(lib, b"eglGetPlatformDisplay\0")
+                    } else {
+                        Some(std::mem::transmute_copy::<
+                            *const c_void,
+                            EglGetPlatformDisplay,
+                        >(&p))
+                    }
+                };
+
+                let mut dpy = match gpd {
+                    Some(f) => f(EGL_PLATFORM_SURFACELESS_MESA, ptr::null_mut(), ptr::null()),
+                    None => ptr::null_mut(),
+                };
+                let (mut maj, mut min) = (0i32, 0i32);
+                let mut ok = !dpy.is_null() && initialize(dpy, &mut maj, &mut min) != 0;
+                if !ok {
+                    if let Some(gd) = get_display {
+                        let d = gd(ptr::null_mut());
+                        if !d.is_null() && initialize(d, &mut maj, &mut min) != 0 {
+                            dpy = d;
+                            ok = true;
+                        }
+                    }
+                }
+                if !ok {
+                    return Err("could not initialize an EGL display".into());
+                }
+                if bind_api(EGL_OPENGL_API) == 0 {
+                    terminate(dpy);
+                    return Err("EGL OpenGL API is unavailable".into());
+                }
+
+                let cfg_attribs = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_BIT,
+                    EGL_NONE,
+                ];
+                let mut cfg: *mut c_void = ptr::null_mut();
+                let mut n = 0i32;
+                let have_cfg = choose_config(dpy, cfg_attribs.as_ptr(), &mut cfg, 1, &mut n) != 0
+                    && n > 0
+                    && !cfg.is_null();
+                if !have_cfg {
+                    cfg = ptr::null_mut();
+                }
+
+                let attempts: [&[i32]; 3] = [
+                    &[
+                        EGL_CONTEXT_MAJOR_VERSION,
+                        3,
+                        EGL_CONTEXT_MINOR_VERSION,
+                        3,
+                        EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                        EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                        EGL_NONE,
+                    ],
+                    &[
+                        EGL_CONTEXT_MAJOR_VERSION,
+                        3,
+                        EGL_CONTEXT_MINOR_VERSION,
+                        0,
+                        EGL_NONE,
+                    ],
+                    &[EGL_NONE],
+                ];
+                let mut ctx = ptr::null_mut();
+                for attribs in attempts {
+                    ctx = create_context(dpy, cfg, ptr::null_mut(), attribs.as_ptr());
+                    if !ctx.is_null() {
+                        break;
+                    }
+                    if !cfg.is_null() {
+                        // Mesa's EGL_KHR_no_config_context / EGL_MESA_configless_context.
+                        ctx =
+                            create_context(dpy, ptr::null_mut(), ptr::null_mut(), attribs.as_ptr());
+                        if !ctx.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if ctx.is_null() {
+                    terminate(dpy);
+                    return Err("could not create an OpenGL context".into());
+                }
+                if make_current(dpy, ptr::null_mut(), ptr::null_mut(), ctx) == 0 {
+                    destroy_context(dpy, ctx);
+                    terminate(dpy);
+                    return Err("eglMakeCurrent failed".into());
+                }
+
+                let gl = match load_gl(get_proc_address) {
+                    Ok(gl) => gl,
+                    Err(e) => {
+                        make_current(dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                        destroy_context(dpy, ctx);
+                        terminate(dpy);
+                        return Err(e);
+                    }
+                };
+                let export = load_export(get_proc_address);
+                Ok(Self {
+                    dpy,
+                    ctx,
+                    get_proc_address,
+                    make_current,
+                    destroy_context,
+                    terminate,
+                    gl,
+                    export,
+                })
+            }
+        }
+
+        fn create_target(&self, w: u32, h: u32) -> Result<GlTarget, String> {
+            unsafe {
+                let mut tex = 0u32;
+                (self.gl.gen_textures)(1, &mut tex);
+                if tex == 0 {
+                    return Err("glGenTextures failed".into());
+                }
+                (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
+                (self.gl.tex_image2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA8,
+                    w as i32,
+                    h as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    ptr::null(),
+                );
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (self.gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+                let mut fbo = 0u32;
+                (self.gl.gen_framebuffers)(1, &mut fbo);
+                if fbo == 0 {
+                    (self.gl.delete_textures)(1, &tex);
+                    return Err("glGenFramebuffers failed".into());
+                }
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                (self.gl.framebuffer_texture2d)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    tex,
+                    0,
+                );
+                let status = (self.gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+                if status != GL_FRAMEBUFFER_COMPLETE {
+                    (self.gl.delete_framebuffers)(1, &fbo);
+                    (self.gl.delete_textures)(1, &tex);
+                    return Err(format!("framebuffer incomplete: {status:#x}"));
+                }
+                Ok(GlTarget { texture: tex, fbo })
+            }
+        }
+
+        fn delete_target(&self, target: &GlTarget) {
+            unsafe {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl.delete_framebuffers)(1, &target.fbo);
+                (self.gl.delete_textures)(1, &target.texture);
+            }
+        }
+
+        fn export_target(&self, texture: u32) -> Result<Exported, String> {
+            let export = self.export.as_ref().ok_or("dmabuf export unavailable")?;
+            unsafe {
+                let image = (export.create_image)(
+                    self.dpy,
+                    self.ctx,
+                    EGL_GL_TEXTURE_2D_KHR,
+                    texture as usize as *mut c_void,
+                    ptr::null(),
+                );
+                if image.is_null() {
+                    return Err("eglCreateImageKHR failed".into());
+                }
+                let mut fourcc: i32 = 0;
+                let mut nplanes: i32 = 0;
+                let mut modifiers = [0u64; 4];
+                let query_ok = (export.export_query)(
+                    self.dpy,
+                    image,
+                    &mut fourcc,
+                    &mut nplanes,
+                    modifiers.as_mut_ptr(),
+                ) != 0;
+                let mut fds = [-1i32; 4];
+                let mut strides = [0i32; 4];
+                let mut offsets = [0i32; 4];
+                let mut exported = false;
+                if query_ok && nplanes == 1 {
+                    exported = (export.export_image)(
+                        self.dpy,
+                        image,
+                        fds.as_mut_ptr(),
+                        strides.as_mut_ptr(),
+                        offsets.as_mut_ptr(),
+                    ) != 0
+                        && fds[0] >= 0;
+                }
+                (export.destroy_image)(self.dpy, image);
+                for fd in &fds[1..] {
+                    if *fd >= 0 {
+                        libc::close(*fd);
+                    }
+                }
+                if !exported || strides[0] <= 0 || offsets[0] < 0 {
+                    if fds[0] >= 0 {
+                        libc::close(fds[0]);
+                    }
+                    return Err("dmabuf export failed".into());
+                }
+                Ok(Exported {
+                    fourcc: fourcc as u32,
+                    modifier: modifiers[0],
+                    fd: OwnedFd::from_raw_fd(fds[0]),
+                    stride: strides[0] as u32,
+                    offset: offsets[0] as u32,
+                })
+            }
+        }
+    }
+
+    unsafe extern "C" fn mpv_get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+        if ctx.is_null() || name.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `ctx` is the live `ProcAddr` owned by the render thread for the lifetime of
+        // the mpv render context.
+        let pa = unsafe { &*(ctx as *const ProcAddr) };
+        unsafe { (pa.get_proc_address)(name) as *mut c_void }
+    }
+
+    fn build_dmabuf_slots(
+        gl: &GlEnv,
+        formats: &[(u32, u64)],
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<DmabufSlot>, String> {
+        if gl.export.is_none() {
+            return Err("dmabuf export extension unavailable".into());
+        }
+        let mut slots: Vec<DmabufSlot> = Vec::with_capacity(DMABUF_SLOTS);
+        for _ in 0..DMABUF_SLOTS {
+            let target = match gl.create_target(w, h) {
+                Ok(t) => t,
+                Err(e) => {
+                    for s in slots.drain(..) {
+                        gl.delete_target(&s.target);
+                    }
+                    return Err(e);
+                }
+            };
+            let exported = match gl.export_target(target.texture) {
+                Ok(e) => e,
+                Err(e) => {
+                    gl.delete_target(&target);
+                    for s in slots.drain(..) {
+                        gl.delete_target(&s.target);
+                    }
+                    return Err(e);
+                }
+            };
+            if !formats
+                .iter()
+                .any(|&(fc, m)| fc == exported.fourcc && m == exported.modifier)
+            {
+                drop(exported.fd);
+                gl.delete_target(&target);
+                for s in slots.drain(..) {
+                    gl.delete_target(&s.target);
+                }
+                return Err("dmabuf format is not importable by the window GPU".into());
+            }
+            let plane = DmabufPlane {
+                fd: exported.fd,
+                offset: exported.offset,
+                stride: exported.stride,
+                modifier: exported.modifier,
+            };
+            let buffer = match DmabufBuffer::new(plane, [w, h], exported.fourcc) {
+                Ok(b) => Arc::new(b),
+                Err(e) => {
+                    gl.delete_target(&target);
+                    for s in slots.drain(..) {
+                        gl.delete_target(&s.target);
+                    }
+                    return Err(e);
+                }
+            };
+            slots.push(DmabufSlot { target, buffer });
+        }
+        Ok(slots)
+    }
+
+    /// Open a DRM render node for mpv's VAAPI/DRM interop. Without this mpv's direct VAAPI
+    /// hwdec cannot open a VA display under a surfaceless EGL context and falls back to a copy.
+    fn open_render_node() -> i32 {
+        if let Some(target) = linux::import_target() {
+            if let Some(path) = target.render_node {
+                if let Ok(c) = CString::new(path) {
+                    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+                    if fd >= 0 {
+                        return fd;
+                    }
+                }
+            }
+        }
+        for i in 128..136 {
+            let path = format!("/dev/dri/renderD{i}\0");
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr() as *const c_char,
+                    libc::O_RDWR | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                return fd;
+            }
+        }
+        -1
+    }
+
+    fn render_to_target(
+        rc: *mut libmpv2_sys::mpv_render_context,
+        target: &GlTarget,
+        w: u32,
+        h: u32,
+    ) -> i32 {
+        use libmpv2_sys as sys;
+        unsafe {
+            let mut fbo = sys::mpv_opengl_fbo {
+                fbo: target.fbo as i32,
+                w: w as i32,
+                h: h as i32,
+                internal_format: GL_RGBA8,
+            };
+            // Flip while rendering into the FBO so memory row 0 is the top video row: that is
+            // what both glReadPixels (for ByteFrame) and Vulkan sampling of the dmabuf expect.
+            let mut flip: c_int = 1;
+            let mut params = [
+                render_param(
+                    sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
+                    &mut fbo as *mut _ as *mut c_void,
+                ),
+                render_param(
+                    sys::mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y,
+                    &mut flip as *mut _ as *mut c_void,
+                ),
+                render_param(0, ptr::null_mut()),
+            ];
+            sys::mpv_render_context_render(rc, params.as_mut_ptr())
+        }
+    }
+
+    fn readback_to_pool(
+        gl: &GlEnv,
+        target: &GlTarget,
+        w: u32,
+        h: u32,
+        pool: &PlanePool,
+    ) -> Vec<u8> {
+        let len = w as usize * h as usize * 4;
+        let mut buf = pool.take(len);
+        unsafe {
+            (gl.gl.bind_framebuffer)(GL_FRAMEBUFFER, target.fbo);
+            (gl.gl.pixel_storei)(GL_PACK_ALIGNMENT, 1);
+            (gl.gl.read_pixels)(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                buf.as_mut_ptr() as *mut c_void,
+            );
+            // SAFETY: glReadPixels just wrote all `w * h * 4` bytes.
+            buf.set_len(len);
+        }
+        // glReadPixels returns rows bottom-up (GL origin), while Rune's ByteFrame expects rows
+        // top-down. Flip row order in place by swapping the row pairs from the outside in.
+        let row = w as usize * 4;
+        let rows = h as usize;
+        let base = buf.as_mut_ptr();
+        for y in 0..rows / 2 {
+            unsafe {
+                let top = base.add(y * row);
+                let bottom = base.add((rows - 1 - y) * row);
+                ptr::swap_nonoverlapping(top, bottom, row);
+            }
+        }
+        buf
+    }
+
+    pub(super) fn render_loop_gpu(
+        mpv: &Arc<Mpv>,
+        surface: &NativeSurface,
+        wake: &Arc<Wake>,
+        stop: &Arc<AtomicBool>,
+        pool: &Arc<PlanePool>,
+        budget: &Arc<AtomicU8>,
+        ready: &RenderReady,
+        render_mode: &Arc<AtomicU8>,
+    ) -> Result<(), String> {
+        use libmpv2_sys as sys;
+
+        let client = mpv
+            .create_client(Some("rune-mpv-render"))
+            .map_err(|e| format!("mpv render client: {e}"))?;
+
+        let gl = GlEnv::new()?;
+
+        let render_fd = open_render_node();
+        let proc_addr = Box::new(ProcAddr {
+            get_proc_address: gl.get_proc_address,
+        });
+
+        let mut api = *b"opengl\0";
+        let init_params = sys::mpv_opengl_init_params {
+            get_proc_address: Some(mpv_get_proc),
+            get_proc_address_ctx: &*proc_addr as *const ProcAddr as *mut c_void,
+        };
+        let mut drm_params = sys::mpv_opengl_drm_params_v2 {
+            fd: -1,
+            crtc_id: -1,
+            connector_id: -1,
+            atomic_request_ptr: ptr::null_mut(),
+            render_fd,
+        };
+        let mut params_vec = vec![
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                api.as_mut_ptr() as *mut c_void,
+            ),
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                &init_params as *const _ as *mut c_void,
+            ),
+        ];
+        if render_fd >= 0 {
+            params_vec.push(render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_DRM_DISPLAY_V2,
+                &mut drm_params as *mut _ as *mut c_void,
+            ));
+        }
+        params_vec.push(render_param(0, ptr::null_mut()));
+
+        let mut rc: *mut sys::mpv_render_context = ptr::null_mut();
+        let create_err = unsafe {
+            sys::mpv_render_context_create(&mut rc, client.ctx.as_ptr(), params_vec.as_mut_ptr())
+        };
+        if create_err < 0 || rc.is_null() {
+            if render_fd >= 0 {
+                unsafe { libc::close(render_fd) };
+            }
+            return Err(format!("mpv OpenGL render context: error {create_err}"));
+        }
+
+        unsafe {
+            sys::mpv_render_context_set_update_callback(
+                rc,
+                Some(on_mpv_update),
+                Arc::as_ptr(wake) as *mut c_void,
+            );
+        }
+
+        // The render context must exist before any file is opened (see render_loop_sw).
+        render_mode.store(MODE_GPU_READBACK, Ordering::Release);
+        signal_ready(ready, Ok(()));
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut formats: Option<Vec<(u32, u64)>> = None;
+        let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
+        let mut dmabuf_disabled = std::env::var_os("RSMPV_NO_DMABUF").is_some();
+        let mut dmabuf_active = false;
+        let mut slots: Vec<DmabufSlot> = Vec::new();
+        let mut readback_target: Option<GlTarget> = None;
+        let mut size = (0u32, 0u32);
+        let mut frame_id: u64 = 0;
+        let mut push_seq: u64 = 0;
+        let mut format_retry: u32 = 0;
+
+        while !stop.load(Ordering::Acquire) {
+            let _ = wake.wait(stop, Duration::from_millis(16));
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+
+            let flags = unsafe { sys::mpv_render_context_update(rc) };
+            if flags & (sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
+                continue;
+            }
+
+            let mut dw = client.get_property::<i64>("dwidth").unwrap_or(0);
+            let mut dh = client.get_property::<i64>("dheight").unwrap_or(0);
+            if dw <= 0 || dh <= 0 {
+                dw = client.get_property::<i64>("width").unwrap_or(0);
+                dh = client.get_property::<i64>("height").unwrap_or(0);
+            }
+            if dw <= 0 || dh <= 0 {
+                continue;
+            }
+            let (w, h) = render_size(dw as u32, dh as u32, budget.load(Ordering::Relaxed));
+
+            if (w, h) != size {
+                for s in slots.drain(..) {
+                    gl.delete_target(&s.target);
+                }
+                if let Some(t) = readback_target.take() {
+                    gl.delete_target(&t);
+                }
+                dmabuf_active = false;
+                size = (w, h);
+            }
+
+            // A failed dmabuf import reported by Rune (on_read error or a surface error) switches
+            // this stream to GPU readback.
+            if !dmabuf_disabled && failed.load(Ordering::Acquire) {
+                dmabuf_disabled = true;
+                dmabuf_active = false;
+                for s in slots.drain(..) {
+                    gl.delete_target(&s.target);
+                }
+                render_mode.store(MODE_GPU_READBACK, Ordering::Release);
+            }
+            if dmabuf_active && surface.last_error().is_some() {
+                dmabuf_disabled = true;
+                dmabuf_active = false;
+                for s in slots.drain(..) {
+                    gl.delete_target(&s.target);
+                }
+                render_mode.store(MODE_GPU_READBACK, Ordering::Release);
+            }
+
+            if !dmabuf_active && !dmabuf_disabled {
+                if formats.is_none() {
+                    if format_retry == 0 {
+                        let fmts = linux::import_formats();
+                        if fmts.is_empty() {
+                            format_retry = 12;
+                        } else {
+                            formats = Some(fmts);
+                        }
+                    } else {
+                        format_retry -= 1;
+                    }
+                }
+                if let Some(fmts) = formats.as_ref() {
+                    match build_dmabuf_slots(&gl, fmts, w, h) {
+                        Ok(s) => {
+                            slots = s;
+                            dmabuf_active = true;
+                            push_seq = 0;
+                            render_mode.store(MODE_GPU_DMABUF, Ordering::Release);
+                            if debug {
+                                let hwdec = client
+                                    .get_property::<String>("hwdec-current")
+                                    .unwrap_or_else(|_| "unknown".into());
+                                eprintln!("rsmpv: GPU dmabuf active ({}x{}, hwdec={hwdec})", w, h);
+                            }
+                        }
+                        Err(e) => {
+                            if debug {
+                                eprintln!("rsmpv: dmabuf unavailable ({e}); using GPU readback");
+                            }
+                            dmabuf_disabled = true;
+                            render_mode.store(MODE_GPU_READBACK, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            if dmabuf_active && !slots.is_empty() {
+                let idx = (push_seq as usize) % slots.len();
+                let target = &slots[idx].target;
+                let render_err = render_to_target(rc, target, w, h);
+                if render_err < 0 {
+                    continue;
+                }
+                // Make sure the GPU has finished writing before Rune samples the dmabuf.
+                unsafe { (gl.gl.finish)() };
+                push_seq = push_seq.wrapping_add(1);
+
+                let failed_flag = Arc::clone(&failed);
+                let buffer = Arc::clone(&slots[idx].buffer);
+                let dmabuf = Dmabuf::new(buffer).on_read(move |result| {
+                    if result.is_err() {
+                        failed_flag.store(true, Ordering::Release);
+                    }
+                });
+                // Rune samples dmabufs bottom-row-first while our flipped GL FBO has the top
+                // row first, so tell Rune to flip vertically while sampling.
+                match surface.push_dmabuf_oriented(dmabuf, frame_id.wrapping_add(1), Orient::FLIP_V)
+                {
+                    Ok(()) => {
+                        frame_id = frame_id.wrapping_add(1);
+                        unsafe { sys::mpv_render_context_report_swap(rc) };
+                    }
+                    Err(_) => {
+                        dmabuf_disabled = true;
+                        dmabuf_active = false;
+                        for s in slots.drain(..) {
+                            gl.delete_target(&s.target);
+                        }
+                        render_mode.store(MODE_GPU_READBACK, Ordering::Release);
+                    }
+                }
+            } else {
+                if readback_target.is_none() {
+                    match gl.create_target(w, h) {
+                        Ok(t) => readback_target = Some(t),
+                        Err(e) => return Err(format!("GPU readback target: {e}")),
+                    }
+                }
+                let target = readback_target
+                    .as_ref()
+                    .expect("readback target created above");
+                let render_err = render_to_target(rc, target, w, h);
+                if render_err < 0 {
+                    continue;
+                }
+                let buf = readback_to_pool(&gl, target, w, h, pool);
+                frame_id = frame_id.wrapping_add(1);
+                // GL_RGBA bytes are [R, G, B, A]; Rune's Rgbx reads [R, G, B, X] and forces
+                // opaque alpha.
+                let frame = ByteFrame {
+                    width: w,
+                    height: h,
+                    format: Format::Rgbx,
+                    color: ColorInfo::default(),
+                    planes: [buf, Vec::new()],
+                };
+                let recycler: Arc<dyn PlaneRecycler> = pool.clone();
+                let _ = surface.push_bytes_with_recycler(frame, frame_id, recycler);
+                unsafe { sys::mpv_render_context_report_swap(rc) };
+            }
+        }
+
+        for s in slots.drain(..) {
+            gl.delete_target(&s.target);
+        }
+        if let Some(t) = readback_target.take() {
+            gl.delete_target(&t);
+        }
+        unsafe {
+            sys::mpv_render_context_set_update_callback(rc, None, ptr::null_mut());
+            sys::mpv_render_context_free(rc);
+        }
+        if render_fd >= 0 {
+            unsafe { libc::close(render_fd) };
+        }
+        // Keep the proc-address context alive until after the render context is freed.
+        drop(proc_addr);
+        drop(client);
+        drop(gl);
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -704,8 +1759,10 @@ struct State {
     _events: Option<EventWatcher>,
     errors: Arc<Mutex<Option<String>>>,
     waker: Option<Waker>,
-    /// Shared render-resolution cap: 0 = 720p, 1 = 1080p, 2 = 480p.
+    /// Shared render resolution preset: 0 = Native (no cap), 1 = 1080p, 2 = 720p, 3 = 480p.
     budget: Arc<AtomicU8>,
+    /// Current render path reported by the render worker (`MODE_*`).
+    render_mode: Arc<AtomicU8>,
 
     // Snapshot of mpv properties, refreshed in `poll`
     idle: bool,
@@ -751,7 +1808,10 @@ fn parse_cli_target() -> Option<String> {
         }
         if arg.starts_with('-') {
             // Skip a value for common flags when the target is not one of Rune's own.
-            if matches!(arg.as_str(), "--watch-later-dir" | "--script" | "--snap" | "--tree") {
+            if matches!(
+                arg.as_str(),
+                "--watch-later-dir" | "--script" | "--snap" | "--tree"
+            ) {
                 let _ = iter.next();
             }
             continue;
@@ -772,6 +1832,8 @@ fn state() -> State {
         let _ = init.set_option("osc", false);
         let _ = init.set_option("osd-level", 0i64);
         let _ = init.set_option("hwdec", "auto-safe");
+        // Render into 8-bit RGBA FBOs directly (our dmabuf/readback targets are RGBA8).
+        let _ = init.set_option("fbo-format", "rgba8");
         let _ = init.set_option("keep-open", "yes");
         let _ = init.set_option("audio-client-name", "Rune MPV");
         let _ = init.set_option("title", "Rune MPV");
@@ -788,12 +1850,14 @@ fn state() -> State {
     let surface = NativeSurface::new();
     let errors = Arc::new(Mutex::new(None));
     let budget = Arc::new(AtomicU8::new(0));
+    let render_mode = Arc::new(AtomicU8::new(MODE_STARTING));
 
     let render = spawn_render_worker(
         Arc::clone(&mpv),
         surface.clone(),
         Arc::clone(&errors),
         Arc::clone(&budget),
+        Arc::clone(&render_mode),
     );
     let events = spawn_event_watcher(Arc::clone(&mpv), Arc::clone(&errors));
 
@@ -807,6 +1871,7 @@ fn state() -> State {
         errors,
         waker: None,
         budget,
+        render_mode,
         idle: true,
         paused: false,
         eof: false,
@@ -894,8 +1959,16 @@ fn read_tracks(mpv: &Mpv) -> Tracks {
             format!("Track {id}")
         };
         match ty.as_str() {
-            "audio" => out.audio.push(Track { id, label, selected }),
-            "sub" => out.subs.push(Track { id, label, selected }),
+            "audio" => out.audio.push(Track {
+                id,
+                label,
+                selected,
+            }),
+            "sub" => out.subs.push(Track {
+                id,
+                label,
+                selected,
+            }),
             "video" if !albumart => out.video = true,
             _ => {}
         }
@@ -946,7 +2019,11 @@ impl State {
         }
         let t = secs.max(0.0);
         let target = format!("{t:.3}");
-        let mode = if fast { "absolute+keyframes" } else { "absolute+exact" };
+        let mode = if fast {
+            "absolute+keyframes"
+        } else {
+            "absolute+exact"
+        };
         let _ = self.mpv.command("seek", &[&target, mode]);
     }
 
@@ -1038,7 +2115,7 @@ impl State {
     }
 
     fn cycle_quality(&mut self) {
-        self.quality = (self.quality + 1) % 3;
+        self.quality = (self.quality + 1) % 4;
         self.budget.store(self.quality, Ordering::Relaxed);
     }
 
@@ -1119,7 +2196,10 @@ impl State {
         let paused = self.mpv.get_property::<bool>("pause").unwrap_or(true);
         changed |= set_if_changed(&mut self.paused, paused);
 
-        let eof = self.mpv.get_property::<bool>("eof-reached").unwrap_or(false);
+        let eof = self
+            .mpv
+            .get_property::<bool>("eof-reached")
+            .unwrap_or(false);
         changed |= set_if_changed(&mut self.eof, eof);
 
         let buffering = self
@@ -1131,7 +2211,11 @@ impl State {
         let time = self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
         let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
         let duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);
-        let duration = if duration.is_finite() { duration.max(0.0) } else { 0.0 };
+        let duration = if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            0.0
+        };
         // `time-pos` ticks continuously while playing, so compare with a small tolerance.
         if (self.time - time).abs() > 1e-4 {
             self.time = time;
@@ -1169,7 +2253,11 @@ impl State {
         }
 
         // Track list (audio / subtitle selection, and whether the file has a real video track).
-        let tracks = if idle { Tracks::default() } else { read_tracks(&self.mpv) };
+        let tracks = if idle {
+            Tracks::default()
+        } else {
+            read_tracks(&self.mpv)
+        };
         let tracks_loaded = tracks.loaded;
         let video_track = tracks.video;
         let has_video = dw > 0 && dh > 0 && video_track;
@@ -1429,9 +2517,10 @@ fn source_resolution(w: i64, h: i64) -> String {
 
 fn quality_label(q: u8) -> &'static str {
     match q {
+        0 => "Native",
         1 => "1080p",
-        2 => "480p",
-        _ => "720p",
+        2 => "720p",
+        _ => "480p",
     }
 }
 
@@ -1560,7 +2649,8 @@ fn icon_button(
     } else {
         white(0.17)
     };
-    let mut b = el().key(key)
+    let mut b = el()
+        .key(key)
         .role("button")
         .label(a11y)
         .focusable(true)
@@ -1579,7 +2669,8 @@ fn icon_button(
 }
 
 fn primary_pill(key: &str, glyph: &'static Icon, caption: &'static str, a11y: &'static str) -> El {
-    row().key(key)
+    row()
+        .key(key)
         .role("button")
         .label(a11y)
         .focusable(true)
@@ -1605,7 +2696,8 @@ fn keycap(label: &'static str) -> El {
 }
 
 fn hint_pair(key: &'static str, label: &'static str) -> El {
-    row().items_center()
+    row()
+        .items_center()
         .gap(6.0)
         .child(keycap(key))
         .child(text(label).font(HINT).color(white(0.42)))
@@ -1646,7 +2738,8 @@ fn top_bar(s: &State, accent: Color) -> El {
         }
     };
 
-    row().key("top-bar")
+    row()
+        .key("top-bar")
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
         .h(132.0)
         .px(26.0)
@@ -1661,7 +2754,8 @@ fn top_bar(s: &State, accent: Color) -> El {
         )
         .child(el().size(1.0, 32.0).fill(white(0.16)))
         .child(
-            col().key("title-block")
+            col()
+                .key("title-block")
                 .grow(1.0)
                 .gap(1.0)
                 .child(text(state_label).font(META).color(white(0.62)))
@@ -1669,14 +2763,11 @@ fn top_bar(s: &State, accent: Color) -> El {
         )
         .child(el().size(1.0, 32.0).fill(white(0.16)))
         .child(
-            row().key("brand")
+            row()
+                .key("brand")
                 .items_center()
                 .child(icon(&icons::FILM, 17.0).color(accent))
-                .child(
-                    text(" rune mpv.")
-                        .font(BRAND_STYLE)
-                        .color(Color::WHITE),
-                ),
+                .child(text(" rune mpv.").font(BRAND_STYLE).color(Color::WHITE)),
         )
 }
 
@@ -1686,7 +2777,10 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
     } else {
         0.0
     };
-    let shown = s.scrub_target.unwrap_or(s.time).clamp(0.0, duration.max(0.0));
+    let shown = s
+        .scrub_target
+        .unwrap_or(s.time)
+        .clamp(0.0, duration.max(0.0));
     let progress = if duration > 0.0 {
         (shown / duration).clamp(0.0, 1.0) as f32
     } else {
@@ -1703,7 +2797,8 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
     };
     let a11y = format!("{} / {}", fmt_time(shown), fmt_time(duration));
 
-    row().key("seek-row")
+    row()
+        .key("seek-row")
         .w_full()
         .items_center()
         .gap(14.0)
@@ -1888,7 +2983,11 @@ fn center_status(s: &State) -> String {
 fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     let has_media = !s.idle;
     let playing_now = !s.paused && !s.eof && !s.idle;
-    let play_icon = if playing_now { &icons::PAUSE_SOLID } else { &icons::PLAY_SOLID };
+    let play_icon = if playing_now {
+        &icons::PAUSE_SOLID
+    } else {
+        &icons::PLAY_SOLID
+    };
     let play_label = if s.idle {
         "Open a media file"
     } else if s.paused || s.eof {
@@ -1896,7 +2995,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     } else {
         "Pause"
     };
-    let play = el().key("play")
+    let play = el()
+        .key("play")
         .role("button")
         .label(play_label)
         .focusable(true)
@@ -1916,11 +3016,26 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
             }
         });
 
-    let back = icon_button("back-10", &icons::REPLAY_10, "Back 10 seconds", false, false, 23.0, accent)
-        .on_press(|s: &mut State| s.nudge(-SEEK_STEP));
-    let forward =
-        icon_button("forward-10", &icons::FORWARD_10, "Forward 10 seconds", false, false, 23.0, accent)
-            .on_press(|s: &mut State| s.nudge(SEEK_STEP));
+    let back = icon_button(
+        "back-10",
+        &icons::REPLAY_10,
+        "Back 10 seconds",
+        false,
+        false,
+        23.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.nudge(-SEEK_STEP));
+    let forward = icon_button(
+        "forward-10",
+        &icons::FORWARD_10,
+        "Forward 10 seconds",
+        false,
+        false,
+        23.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.nudge(SEEK_STEP));
 
     let vol_icon = if s.muted || s.volume <= 0.0 {
         &icons::VOLUME_X
@@ -1940,7 +3055,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|s: &mut State| s.toggle_mute());
 
-    let left = row().key("transport-left")
+    let left = row()
+        .key("transport-left")
         .items_center()
         .gap(2.0)
         .child(play)
@@ -1950,7 +3066,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(volume_slider(s));
 
     let center_text = center_status(s);
-    let center = row().key("transport-center")
+    let center = row()
+        .key("transport-center")
         .grow(1.0)
         .justify_center()
         .items_center()
@@ -1959,7 +3076,11 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     let loop_btn = icon_button(
         "loop",
         &icons::REPEAT,
-        if s.loop_file { "Loop file: on" } else { "Loop file: off" },
+        if s.loop_file {
+            "Loop file: on"
+        } else {
+            "Loop file: off"
+        },
         s.loop_file,
         false,
         20.0,
@@ -2002,8 +3123,16 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
 
     let full_btn = icon_button(
         "fullscreen",
-        if fullscreen { &icons::MINIMIZE } else { &icons::MAXIMIZE },
-        if fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+        if fullscreen {
+            &icons::MINIMIZE
+        } else {
+            &icons::MAXIMIZE
+        },
+        if fullscreen {
+            "Exit fullscreen"
+        } else {
+            "Fullscreen"
+        },
         false,
         false,
         20.0,
@@ -2011,7 +3140,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|_s: &mut State, tx: &mut Tx| tx.toggle_full_screen());
 
-    let right = row().key("transport-right")
+    let right = row()
+        .key("transport-right")
         .items_center()
         .gap(4.0)
         .child(loop_btn)
@@ -2020,7 +3150,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(settings_btn)
         .child(full_btn);
 
-    let controls = row().key("transport")
+    let controls = row()
+        .key("transport")
         .w_full()
         .items_center()
         .gap(8.0)
@@ -2028,7 +3159,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(center)
         .child(right);
 
-    col().key("bottom-bar")
+    col()
+        .key("bottom-bar")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .gap(2.0)
         .px(26.0)
@@ -2053,7 +3185,8 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
 // ---------------------------------------------------------------------------------------------
 
 fn panel_shell(key: &str, width: f32) -> El {
-    col().key(key)
+    col()
+        .key(key)
         .pin(None, None, Some(PANEL_RIGHT), Some(PANEL_BOTTOM))
         .w(width)
         .gap(6.0)
@@ -2085,7 +3218,8 @@ fn close_btn() -> El {
 }
 
 fn panel_header(title: &'static str) -> El {
-    row().w_full()
+    row()
+        .w_full()
         .items_center()
         .gap(8.0)
         .child(text(title).font(PANEL_TITLE).color(Color::WHITE).grow(1.0))
@@ -2094,7 +3228,8 @@ fn panel_header(title: &'static str) -> El {
 
 fn speed_panel(s: &State) -> El {
     let current = s.speed;
-    let mut seg = row().key("speed-seg")
+    let mut seg = row()
+        .key("speed-seg")
         .w_full()
         .items_center()
         .gap(2.0)
@@ -2105,7 +3240,8 @@ fn speed_panel(s: &State) -> El {
     for &v in SPEEDS.iter() {
         let selected = (current - v).abs() < 0.005;
         let label = fmt_speed(v);
-        let b = el().key(format!("speed-opt-{v}"))
+        let b = el()
+            .key(format!("speed-opt-{v}"))
             .role("button")
             .label(format!("{} speed", fmt_speed(v)))
             .checked(selected)
@@ -2115,7 +3251,11 @@ fn speed_panel(s: &State) -> El {
             .h(32.0)
             .center()
             .radius(999.0)
-            .fill(if selected { Color::WHITE } else { Color::TRANSPARENT })
+            .fill(if selected {
+                Color::WHITE
+            } else {
+                Color::TRANSPARENT
+            })
             .hover(if selected { white(0.92) } else { white(0.10) })
             .press(if selected { white(0.82) } else { white(0.18) })
             .child(
@@ -2138,17 +3278,23 @@ fn speed_panel(s: &State) -> El {
     panel_shell("speed-panel", PANEL_W_SPEED)
         .child(panel_header("Playback speed"))
         .child(
-            col().w_full()
+            col()
+                .w_full()
                 .items_center()
                 .gap(2.0)
                 .pt(6.0)
                 .pb(4.0)
-                .child(text(fmt_speed(current)).font(BIG_NUMBER).color(Color::WHITE))
+                .child(
+                    text(fmt_speed(current))
+                        .font(BIG_NUMBER)
+                        .color(Color::WHITE),
+                )
                 .child(text(caption).font(BODY_S).color(white(0.6))),
         )
         .child(seg)
         .child(
-            row().w_full()
+            row()
+                .w_full()
                 .justify_center()
                 .items_center()
                 .gap(6.0)
@@ -2172,12 +3318,17 @@ fn toggle_switch(on: bool, accent: Color) -> El {
         .px(3.5)
         .items_center()
         .fill(if on { accent } else { white(0.14) });
-    tr = if on { tr.justify_end() } else { tr.justify_start() };
+    tr = if on {
+        tr.justify_end()
+    } else {
+        tr.justify_start()
+    };
     tr.child(knob)
 }
 
 fn section_label(glyph: &'static Icon, title: &'static str) -> El {
-    row().w_full()
+    row()
+        .w_full()
         .items_center()
         .gap(7.0)
         .px(2.0)
@@ -2186,7 +3337,8 @@ fn section_label(glyph: &'static Icon, title: &'static str) -> El {
 }
 
 fn track_row(key: String, label: String, selected: bool, pick: Option<Pick>) -> El {
-    let mut r = row().key(key)
+    let mut r = row()
+        .key(key)
         .role("button")
         .label(label.clone())
         .checked(selected)
@@ -2198,7 +3350,11 @@ fn track_row(key: String, label: String, selected: bool, pick: Option<Pick>) -> 
         .px(11.0)
         .py(9.0)
         .radius(12.0)
-        .fill(if selected { white(0.11) } else { Color::TRANSPARENT })
+        .fill(if selected {
+            white(0.11)
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(if selected { white(0.14) } else { white(0.07) })
         .press(white(0.16))
         .child(
@@ -2235,18 +3391,16 @@ fn sub_action_row(
     detail: String,
     a11y: &'static str,
 ) -> El {
-    let mut txt = col()
-        .gap(1.0)
-        .grow(1.0)
-        .child(
-            text(title)
-                .font(if caption.is_empty() { BODY_M } else { BODY_S })
-                .color(Color::WHITE),
-        );
+    let mut txt = col().gap(1.0).grow(1.0).child(
+        text(title)
+            .font(if caption.is_empty() { BODY_M } else { BODY_S })
+            .color(Color::WHITE),
+    );
     if !caption.is_empty() {
         txt = txt.child(text(caption).font(TINY).color(white(0.5)));
     }
-    let mut r = row().key(key)
+    let mut r = row()
+        .key(key)
         .role("button")
         .label(a11y)
         .focusable(true)
@@ -2310,7 +3464,8 @@ fn audio_panel(s: &State, accent: Color) -> El {
     } else {
         "Select a subtitle track first."
     };
-    let auto_row = row().key("auto-sync")
+    let auto_row = row()
+        .key("auto-sync")
         .role("button")
         .label("Auto-sync subtitles")
         .checked(s.auto_sync)
@@ -2326,7 +3481,8 @@ fn audio_panel(s: &State, accent: Color) -> El {
         .hover(white(0.10))
         .press(white(0.14))
         .child(
-            col().gap(1.0)
+            col()
+                .gap(1.0)
                 .grow(1.0)
                 .child(text("Auto-sync").font(ROW_LABEL).color(Color::WHITE))
                 .child(text(auto_hint).font(TINY).color(white(0.5))),
@@ -2334,7 +3490,8 @@ fn audio_panel(s: &State, accent: Color) -> El {
         .child(toggle_switch(s.auto_sync, accent))
         .on_press(|s: &mut State| s.toggle_auto_sync());
 
-    let left = col().key("audio-col")
+    let left = col()
+        .key("audio-col")
         .grow(1.0)
         .gap(8.0)
         .child(section_label(&icons::AUDIO_LINES, "Audio"))
@@ -2366,14 +3523,16 @@ fn audio_panel(s: &State, accent: Color) -> El {
         "Choose a track or load a file"
     };
 
-    let right = col().key("subs-col")
+    let right = col()
+        .key("subs-col")
         .grow(1.0)
         .gap(8.0)
         .child(section_label(&icons::CAPTIONS, "Subtitles"))
         .child(auto_row)
         .child(sub_list)
         .child(
-            row().key("subs-note")
+            row()
+                .key("subs-note")
                 .w_full()
                 .items_center()
                 .gap(6.0)
@@ -2389,7 +3548,8 @@ fn audio_panel(s: &State, accent: Color) -> El {
     panel_shell("audio-panel", PANEL_W_AUDIO)
         .child(panel_header("Audio and subtitles"))
         .child(
-            row().key("audio-cols")
+            row()
+                .key("audio-cols")
                 .w_full()
                 .items_start()
                 .gap(16.0)
@@ -2405,7 +3565,8 @@ fn menu_row(
     detail: String,
     a11y: &'static str,
 ) -> El {
-    row().key(key)
+    row()
+        .key(key)
         .role("button")
         .label(a11y)
         .focusable(true)
@@ -2445,13 +3606,17 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
     } else {
         ellipsize(&raw_title, 24)
     };
-    let source_line = if s.idle {
+    let renderer = mode_label(s.render_mode.load(Ordering::Relaxed));
+    let renderer_line = if s.preview {
         "mpv".to_string()
+    } else if s.idle {
+        format!("mpv · {renderer}")
     } else {
-        format!("mpv · {res}")
+        format!("mpv · {res} · {renderer}")
     };
 
-    let profile = row().key("profile")
+    let profile = row()
+        .key("profile")
         .role("button")
         .label("Open a different file")
         .focusable(true)
@@ -2482,14 +3647,16 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
                 .child(icon(&icons::FILM, 20.0).color(white(0.92))),
         )
         .child(
-            col().gap(2.0)
+            col()
+                .gap(2.0)
                 .grow(1.0)
                 .child(text(title).font(ROW_LABEL).color(Color::WHITE))
                 .child(
-                    row().items_center()
+                    row()
+                        .items_center()
                         .gap(5.0)
                         .child(icon(&icons::LAYERS, 12.0).color(white(0.5)))
-                        .child(text(source_line).font(TINY).color(white(0.52))),
+                        .child(text(renderer_line).font(TINY).color(white(0.52))),
                 ),
         )
         .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(white(0.4)))
@@ -2556,7 +3723,11 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
 
     let window = menu_row(
         "set-window",
-        if fullscreen { &icons::MINIMIZE } else { &icons::MAXIMIZE },
+        if fullscreen {
+            &icons::MINIMIZE
+        } else {
+            &icons::MAXIMIZE
+        },
         "Window",
         if fullscreen { "Fullscreen" } else { "Windowed" }.to_string(),
         "Toggle fullscreen",
@@ -2578,19 +3749,29 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(quality)
         .child(audio)
         .child(speed)
-        .child(el().key("settings-divider").w_full().h(1.0).fill(white(0.08)))
+        .child(
+            el().key("settings-divider")
+                .w_full()
+                .h(1.0)
+                .fill(white(0.08)),
+        )
         .child(picture)
         .child(sound)
         .child(playback)
         .child(window)
         .child(open)
         .child(
-            row().w_full()
+            row()
+                .w_full()
                 .justify_between()
                 .items_center()
                 .px(8.0)
                 .pt(4.0)
-                .child(text("mpv engine · local file").font(TINY).color(white(0.35)))
+                .child(
+                    text("mpv engine · local file")
+                        .font(TINY)
+                        .color(white(0.35)),
+                )
                 .child(text("Rune UI").font(TINY).color(white(0.35))),
         )
 }
@@ -2670,14 +3851,16 @@ fn backdrop(key: &str, accent: Color, warm: bool) -> El {
 }
 
 fn landing(accent: Color) -> El {
-    let brand = row().key("brand-home")
+    let brand = row()
+        .key("brand-home")
         .pin(Some(28.0), Some(24.0), None, None)
         .items_center()
         .gap(8.0)
         .child(icon(&icons::FILM, 17.0).color(accent))
         .child(text("rune mpv.").font(BRAND_STYLE).color(Color::WHITE));
 
-    let hero = col().key("landing-hero")
+    let hero = col()
+        .key("landing-hero")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .gap(12.0)
@@ -2691,7 +3874,11 @@ fn landing(accent: Color) -> El {
                 .shadow(18.0, 44.0, black(0.45))
                 .child(icon(&icons::UPLOAD, 34.0).color(Color::WHITE)),
         )
-        .child(text("Drop a video to play").font(HERO_TITLE).color(Color::WHITE))
+        .child(
+            text("Drop a video to play")
+                .font(HERO_TITLE)
+                .color(Color::WHITE),
+        )
         .child(
             text("mpv decodes the media · Rune draws the interface")
                 .font(BODY_M)
@@ -2699,12 +3886,18 @@ fn landing(accent: Color) -> El {
         )
         .child(
             row().pt(8.0).child(
-                primary_pill("open-hero", &icons::FOLDER_OPEN, "Open file", "Open a media file")
-                    .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
+                primary_pill(
+                    "open-hero",
+                    &icons::FOLDER_OPEN,
+                    "Open file",
+                    "Open a media file",
+                )
+                .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
             ),
         );
 
-    let hints = row().key("landing-hints")
+    let hints = row()
+        .key("landing-hints")
         .pin(Some(0.0), None, Some(0.0), Some(24.0))
         .justify_center()
         .items_center()
@@ -2730,7 +3923,8 @@ fn splash(s: &State) -> El {
     } else {
         format!("{ext} · Local media")
     };
-    let bars = row().key("splash-bars")
+    let bars = row()
+        .key("splash-bars")
         .items_center()
         .gap(5.0)
         .pt(8.0)
@@ -2739,7 +3933,8 @@ fn splash(s: &State) -> El {
         .child(el().size(28.0, 2.5).radius(2.0).fill(white(0.60)))
         .child(el().size(30.0, 2.5).radius(2.0).fill(white(0.88)));
 
-    let info = col().key("splash-info")
+    let info = col()
+        .key("splash-info")
         .pin(Some(42.0), None, None, Some(40.0))
         .gap(4.0)
         .child(text(title).font(SPLASH_TITLE).color(Color::WHITE))
@@ -2792,7 +3987,8 @@ fn drop_overlay(accent: Color) -> El {
         .border(2.0, accent.alpha(0.85))
         .center()
         .child(
-            col().center()
+            col()
+                .center()
                 .gap(10.0)
                 .child(icon(&icons::UPLOAD, 34.0).color(Color::WHITE))
                 .child(text("Drop to play").font(DROP_TITLE).color(Color::WHITE)),
@@ -2800,11 +3996,13 @@ fn drop_overlay(accent: Color) -> El {
 }
 
 fn toast(msg: &str) -> El {
-    row().key("toast-wrap")
+    row()
+        .key("toast-wrap")
         .pin(Some(0.0), Some(122.0), Some(0.0), None)
         .justify_center()
         .child(
-            row().key("toast")
+            row()
+                .key("toast")
                 .role("status")
                 .items_center()
                 .gap(8.0)
@@ -2884,8 +4082,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn demo_tracks() -> (Vec<Track>, Vec<Track>) {
     (
-        vec![Track { id: 1, label: "Original".into(), selected: true }],
-        vec![Track { id: 2, label: "English".into(), selected: false }],
+        vec![Track {
+            id: 1,
+            label: "Original".into(),
+            selected: true,
+        }],
+        vec![Track {
+            id: 2,
+            label: "English".into(),
+            selected: false,
+        }],
     )
 }
 
@@ -2909,7 +4115,7 @@ fn scene_paused(s: &mut State) {
     s.speed = 1.0;
     s.loop_file = false;
     s.fit_mode = 0;
-    s.quality = 1;
+    s.quality = 0;
     s.auto_sync = false;
     s.sub_scale = 1.0;
     s.panel = Panel::None;
@@ -2976,7 +4182,11 @@ fn scene_audioonly(s: &mut State) {
     s.volume = 88.0;
     s.speed = 1.0;
     s.title = "Moonlight Sonata.flac".into();
-    s.audio_tracks = vec![Track { id: 1, label: "Original".into(), selected: true }];
+    s.audio_tracks = vec![Track {
+        id: 1,
+        label: "Original".into(),
+        selected: true,
+    }];
     s.sub_tracks = Vec::new();
 }
 
