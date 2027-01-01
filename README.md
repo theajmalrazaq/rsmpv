@@ -1,0 +1,92 @@
+# rsmpv
+
+A native desktop video player written in Rust. **mpv** (`libmpv`) does the heavy lifting — demuxing,
+decoding, audio output, subtitles, seeking and timing — while **Rune** draws the entire GPU-rendered
+interface and delivers input.
+
+Video frames are passed from libmpv's software render API (`bgr0`) straight into a Rune
+`NativeSurface` (`Bgrx`), so the picture lives inside the Rune window with glass panels, backdrop
+blur and a cinematic chrome-over-video layout.
+
+## Features
+
+- Full-window player with a dark, cinematic overlay UI (glass top/bottom scrims, glass popover panels).
+- Playback controls: play/pause, ±10 s skip, scrub bar with drag-to-seek, volume slider and mute, loop.
+- **Playback speed** panel: `0.5x · 0.75x · 1x · 1.25x · 1.5x · 2x`.
+- **Audio and subtitles** panel: pick audio tracks, toggle subtitles/off, auto-sync, subtitle scale,
+  and load external subtitle files (`.srt`, `.vtt`, `.ass`, …).
+- **Settings** panel: quality (render budget 480p/720p/1080p), picture fit (`Fit` / `Fill` / `Stretch`),
+  sound, loop, fullscreen, and open media.
+- Drag and drop files onto the window to play them; native open-file dialog (`O` / `Ctrl+O`).
+- Audio-only files get an ambient artwork stage; loading shows a warm "Starting playback" splash.
+- `Ends at HH:MM` hint computed from the remaining playback time.
+
+## Install (prebuilt from GitHub Actions)
+
+The Linux x64 release is built on GitHub Actions. After a workflow run has finished:
+
+```bash
+gh run download --repo theajmalrazaq/rsmpv --name rsmpv-linux-x64 --dir /tmp/rsmpv-dl
+tar -xzf /tmp/rsmpv-dl/rsmpv-linux-x64.tar.gz -C /tmp/rsmpv-dl
+/tmp/rsmpv-dl/rsmpv-linux-x64/install.sh
+```
+
+`install.sh` installs `rsmpv` to `~/.local/bin`, the icon to
+`~/.local/share/icons/hicolor/scalable/apps/rsmpv.svg` and a desktop entry (with video/audio MIME
+associations) to `~/.local/share/applications/rsmpv.desktop`.
+
+Runtime requirements: `libmpv` (e.g. `libmpv2` / `libmpv.so.2`), a Vulkan-capable GPU driver, and a
+Wayland (or X11) session.
+
+## Build from source
+
+```bash
+# Ubuntu / Debian build dependencies
+sudo apt-get install -y libmpv-dev pkg-config
+
+cargo build --release
+./target/release/rsmpv /path/to/video.mp4
+```
+
+Or run `./install.sh` from the repository root after building.
+
+## Usage
+
+```bash
+rsmpv                 # open the window, then drop a file or press O
+rsmpv video.mp4       # start playing a file
+```
+
+### Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play / pause (opens a file when idle) |
+| `←` / `→` | Seek ∓10 seconds |
+| `↑` / `↓` | Volume ±5% |
+| `<` / `>` (or `[` / `]`) | Speed down / up |
+| `S` | Cycle playback speed |
+| `M` | Mute / unmute |
+| `L` | Toggle loop |
+| `C` | Audio & subtitles panel |
+| `F` | Toggle fullscreen |
+| `O` / `Ctrl+O` | Open media file |
+| `0` | Jump to start |
+| `,` / `.` | Previous / next frame |
+| `Esc` | Close panel, then leave fullscreen |
+
+## Layout
+
+- `src/main.rs` — the whole player: libmpv software-render worker, event watcher, app state,
+  Lucide icon set, view tree (top bar, transport/scrub bar, glass panels), and headless preview
+  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`).
+- `packaging/` — desktop entry and app icon.
+- `install.sh` — per-user installer.
+- `.github/workflows/build.yml` — GitHub Actions Linux build, artifact upload and tag releases.
+
+## Notes
+
+- Rune is pinned to git revision `5829e585e00e5fc57e385350ac45af458e11abe5` with the
+  `native-file-dialog` feature enabled (XDG portal file chooser on Linux).
+- The software render context must exist before a file is opened; `state()` waits for the render
+  worker handshake before calling `loadfile` so mpv always configures video output.

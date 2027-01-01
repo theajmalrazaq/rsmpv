@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=rsmpv
+GenericName=Video Player
+Comment=Native desktop video player powered by mpv and Rune
+Exec=rsmpv %U
+Icon=rsmpv
+Terminal=false
+Categories=AudioVideo;Video;Player;Audio;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-flv;video/3gpp;audio/mpeg;audio/flac;audio/wav;audio/ogg;audio/opus;audio/mp4;audio/x-m4a;audio/aac;audio/x-aiff;
+Keywords=video;player;mpv;movie;film;media;audio;music;
+StartupNotify=true
+StartupWMClass=Rune MPV

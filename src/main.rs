@@ -1,0 +1,3002 @@
+//! Rune MPV — a native desktop video player.
+//!
+//! * **mpv** (via `libmpv`) does the heavy lifting: demuxing, decoding, audio output,
+//!   subtitles, seeking and timing.
+//! * **Rune** draws the entire interface (GPU-rendered) and delivers input.
+//! * The bridge is libmpv's *software render API*: a worker thread asks mpv to render each
+//!   video frame into a `bgr0` buffer, copies it into a Rune [`NativeSurface`], and Rune
+//!   uploads/display it in the UI tree. The UI thread talks to mpv through the client API.
+//!
+//! Run it with a file:
+//! ```text
+//! cargo run --release -- /path/to/video.mp4
+//! ```
+//! or open the window and drop a file / press **Open**.
+
+use libmpv2::Mpv;
+use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
+use rune::{
+    App, AppSpec, BackdropBlur, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Key,
+    KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker, col, el, icon, row, text,
+};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------------------------
+// Constants, palette & type scale (a dark, cinematic, chrome-over-video look)
+// ---------------------------------------------------------------------------------------------
+
+const KNOB: f32 = 10.0;
+const TRACK_H: f32 = 3.0;
+const SCRUB_H: f32 = 24.0;
+const VOL_W: f32 = 88.0;
+const VOL_H: f32 = 20.0;
+
+const SEEK_STEP: f64 = 10.0;
+const VOLUME_STEP: f64 = 5.0;
+const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const SUB_SCALES: [f64; 4] = [0.9, 1.0, 1.15, 1.3];
+
+const PANEL_W_SPEED: f32 = 384.0;
+const PANEL_W_AUDIO: f32 = 440.0;
+const PANEL_W_SETTINGS: f32 = 392.0;
+const PANEL_RADIUS: f32 = 22.0;
+const PANEL_RIGHT: f32 = 26.0;
+const PANEL_BOTTOM: f32 = 158.0;
+
+const APP_BG: Color = Color { r: 0.02, g: 0.022, b: 0.028, a: 1.0 };
+const DARK_INK: Color = Color { r: 0.035, g: 0.04, b: 0.055, a: 1.0 };
+const ERROR_RED: Color = Color { r: 0.95, g: 0.45, b: 0.42, a: 1.0 };
+
+const DISPLAY: TextStyle = TextStyle::new(29.0, 750.0);
+const BRAND_STYLE: TextStyle = TextStyle::new(19.0, 800.0);
+const SPLASH_TITLE: TextStyle = TextStyle::new(38.0, 780.0);
+const HERO_TITLE: TextStyle = TextStyle::new(33.0, 760.0);
+const DROP_TITLE: TextStyle = TextStyle::new(25.0, 720.0);
+const PANEL_TITLE: TextStyle = TextStyle::new(17.5, 700.0);
+const BIG_NUMBER: TextStyle = TextStyle::new(38.0, 750.0);
+const ROW_LABEL: TextStyle = TextStyle::new(13.5, 560.0);
+const BODY_S: TextStyle = TextStyle::new(12.5, 500.0);
+const BODY_M: TextStyle = TextStyle::new(13.5, 500.0);
+const META: TextStyle = TextStyle::new(11.5, 600.0);
+const HINT: TextStyle = TextStyle::new(11.5, 500.0);
+const TINY: TextStyle = TextStyle::new(10.5, 600.0);
+const TIME_STYLE: TextStyle = TextStyle::new(12.5, 600.0).mono();
+const BTN_STYLE: TextStyle = TextStyle::new(14.0, 650.0);
+
+const MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "m4v", "avi", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp",
+    "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "aiff", "wma",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    None,
+    Speed,
+    Audio,
+    Settings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Track {
+    id: i64,
+    label: String,
+    selected: bool,
+}
+
+#[derive(Default, Clone, PartialEq)]
+struct Tracks {
+    audio: Vec<Track>,
+    subs: Vec<Track>,
+    video: bool,
+    loaded: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Audio(i64),
+    Sub(Option<i64>),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lucide icons (https://lucide.dev, ISC licence) — 24×24 stroke glyphs drawn by Rune's SVG
+// rasteriser and tinted with the element colour. A few solid variants (play/pause) match the
+// crafted media-control look of the reference.
+// ---------------------------------------------------------------------------------------------
+
+mod icons {
+    use rune::Icon;
+
+    macro_rules! lucide {
+        ($name:ident, $id:literal, $body:literal) => {
+            pub static $name: Icon = Icon::svg(
+                $id,
+                concat!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
+                    $body,
+                    "</svg>"
+                ),
+            );
+        };
+    }
+
+    macro_rules! lucide_solid {
+        ($name:ident, $id:literal, $body:literal) => {
+            pub static $name: Icon = Icon::svg(
+                $id,
+                concat!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"#,
+                    $body,
+                    "</svg>"
+                ),
+            );
+        };
+    }
+
+    lucide_solid!(PLAY_SOLID, "lucide-play-solid", r#"<path d="m6 3 14 9-14 9V3Z"/>"#);
+    lucide_solid!(
+        PAUSE_SOLID,
+        "lucide-pause-solid",
+        r#"<rect x="14" y="4" width="4" height="16" rx="1.1"/><rect x="6" y="4" width="4" height="16" rx="1.1"/>"#
+    );
+    // Circular arrow with "10" inside (replay / forward 10 seconds).
+    lucide!(
+        REPLAY_10,
+        "lucide-replay-10",
+        r#"<path d="M3 12a9 9 0 1 0 9-9c-2.52 0-4.93 1-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M8.6 10.4v3.4"/><rect x="11" y="9.8" width="3" height="4.4" rx="1.5"/>"#
+    );
+    lucide!(
+        FORWARD_10,
+        "lucide-forward-10",
+        r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M8.6 10.4v3.4"/><rect x="11" y="9.8" width="3" height="4.4" rx="1.5"/>"#
+    );
+    lucide!(
+        VOLUME_2,
+        "lucide-volume-2",
+        r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>"#
+    );
+    lucide!(
+        VOLUME_1,
+        "lucide-volume-1",
+        r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>"#
+    );
+    lucide!(
+        VOLUME_X,
+        "lucide-volume-x",
+        r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>"#
+    );
+    lucide!(
+        REPEAT,
+        "lucide-repeat",
+        r#"<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>"#
+    );
+    lucide!(
+        MAXIMIZE,
+        "lucide-maximize",
+        r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#
+    );
+    lucide!(
+        MINIMIZE,
+        "lucide-minimize",
+        r#"<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/>"#
+    );
+    lucide!(
+        FOLDER_OPEN,
+        "lucide-folder-open",
+        r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#
+    );
+    lucide!(
+        FILM,
+        "lucide-film",
+        r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>"#
+    );
+    lucide!(
+        MUSIC,
+        "lucide-music",
+        r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
+    );
+    lucide!(
+        UPLOAD,
+        "lucide-upload",
+        r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>"#
+    );
+    lucide!(
+        GAUGE,
+        "lucide-gauge",
+        r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#
+    );
+    lucide!(
+        ARROW_LEFT,
+        "lucide-arrow-left",
+        r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#
+    );
+    lucide!(
+        CAPTIONS,
+        "lucide-captions",
+        r#"<rect width="18" height="14" x="3" y="5" rx="2" ry="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>"#
+    );
+    lucide!(
+        SLIDERS,
+        "lucide-sliders-horizontal",
+        r#"<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>"#
+    );
+    lucide!(
+        X,
+        "lucide-x",
+        r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#
+    );
+    lucide!(
+        CHEVRON_RIGHT,
+        "lucide-chevron-right",
+        r#"<path d="m9 18 6-6-6-6"/>"#
+    );
+    lucide!(
+        LAYERS,
+        "lucide-layers",
+        r#"<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>"#
+    );
+    lucide!(
+        AUDIO_LINES,
+        "lucide-audio-lines",
+        r#"<path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/>"#
+    );
+    lucide!(
+        TYPE_ICON,
+        "lucide-type",
+        r#"<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" x2="15" y1="20" y2="20"/><line x1="12" x2="12" y1="4" y2="20"/>"#
+    );
+    lucide!(
+        CHECK,
+        "lucide-check",
+        r#"<path d="M20 6 9 17l-5-5"/>"#
+    );
+    lucide!(
+        MONITOR,
+        "lucide-monitor",
+        r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
+    );
+    lucide!(
+        IMAGE,
+        "lucide-image",
+        r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#
+    );
+    lucide!(
+        CLOCK,
+        "lucide-clock",
+        r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#
+    );
+    lucide!(
+        LOADER,
+        "lucide-loader-circle",
+        r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// mpv software renderer worker
+// ---------------------------------------------------------------------------------------------
+
+/// A tiny mutex+condvar used to wake the render thread from mpv's update callback.
+struct Wake {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Wake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { pending: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    fn notify(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits up to `timeout` for a notification (or `stop`), without blocking past the timeout.
+    /// Returns whether a notification was pending.
+    fn wait(&self, stop: &AtomicBool, timeout: Duration) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !*pending && !stop.load(Ordering::Acquire) {
+            let (guard, _) = self
+                .cv
+                .wait_timeout(pending, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            pending = guard;
+        }
+        let woken = *pending;
+        *pending = false;
+        woken
+    }
+}
+
+/// 64-byte aligned scratch buffer for libmpv's software renderer (SIMD-friendly stride/pointer).
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+impl AlignedBuf {
+    fn new(len: usize) -> Self {
+        let layout = Layout::from_size_align(len.max(64), 64).expect("valid aligned layout");
+        let ptr = unsafe { alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "out of memory allocating video render buffer");
+        Self { ptr, layout }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { dealloc(self.ptr, self.layout) }
+    }
+}
+
+/// Recycles `Vec<u8>` frame buffers that Rune is done with, avoiding a fresh allocation
+/// for every video frame.
+#[derive(Default)]
+struct PlanePool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PlanePool {
+    fn take(&self, len: usize) -> Vec<u8> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(mut buf) = free.pop() {
+            if buf.capacity() >= len {
+                buf.clear();
+                return buf;
+            }
+        }
+        Vec::with_capacity(len)
+    }
+}
+
+impl PlaneRecycler for PlanePool {
+    fn recycle(&self, mut planes: [Vec<u8>; 2]) {
+        let buf = std::mem::take(&mut planes[0]);
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < 8 {
+            free.push(buf);
+        }
+    }
+}
+
+/// Signals when the software render context is live (or failed to come up).
+type RenderReady = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
+struct RenderWorker {
+    stop: Arc<AtomicBool>,
+    wake: Arc<Wake>,
+    join: Option<JoinHandle<()>>,
+    ready: RenderReady,
+}
+
+impl Drop for RenderWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.wake.pending.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        self.wake.cv.notify_all();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn err_slot(msg: &Arc<Mutex<Option<String>>>, text: String) {
+    let mut slot = msg.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(text);
+    }
+}
+
+unsafe extern "C" fn on_mpv_update(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `Arc::as_ptr(&wake)` and the render thread keeps that `Arc` alive
+    // until after the render context (and its callback) has been freed.
+    let wake = unsafe { &*(ctx as *const Wake) };
+    wake.notify();
+}
+
+fn render_param(type_: u32, data: *mut c_void) -> libmpv2_sys::mpv_render_param {
+    libmpv2_sys::mpv_render_param { type_, data }
+}
+
+fn row_stride(width: u32) -> usize {
+    let bytes = width as usize * 4;
+    (bytes + 63) & !63
+}
+
+/// Fit the video dimensions into the render budget, keeping the aspect ratio and even sizes.
+fn fit_render_size(dw: u32, dh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let dw = dw.max(2) as f64;
+    let dh = dh.max(2) as f64;
+    let scale = (max_w as f64 / dw)
+        .min(max_h as f64 / dh)
+        .min(1.0);
+    let w = (((dw * scale).round() as u32).max(2)) & !1;
+    let h = (((dh * scale).round() as u32).max(2)) & !1;
+    (w, h)
+}
+
+fn signal_ready(ready: &RenderReady, result: Result<(), String>) {
+    let (lock, cv) = &**ready;
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(result);
+        cv.notify_all();
+    }
+}
+
+/// Blocks until the render worker has created its render context (or failed / timed out).
+fn wait_render_ready(ready: &RenderReady) {
+    let (lock, cv) = &**ready;
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..100 {
+        if slot.is_some() {
+            return;
+        }
+        let (guard, _) = cv
+            .wait_timeout(slot, Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
+        slot = guard;
+    }
+}
+
+fn spawn_render_worker(
+    mpv: Arc<Mpv>,
+    surface: NativeSurface,
+    errors: Arc<Mutex<Option<String>>>,
+    budget: Arc<AtomicU8>,
+) -> RenderWorker {
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Wake::new();
+    let pool = Arc::new(PlanePool::default());
+    let ready: RenderReady = Arc::new((Mutex::new(None), Condvar::new()));
+
+    let thread_stop = Arc::clone(&stop);
+    let thread_wake = Arc::clone(&wake);
+    let thread_errors = Arc::clone(&errors);
+    let thread_ready = Arc::clone(&ready);
+
+    let join = thread::Builder::new()
+        .name("rune-mpv-render".into())
+        .spawn(move || {
+            let result = render_loop(
+                &mpv,
+                &surface,
+                &thread_wake,
+                &thread_stop,
+                &pool,
+                &budget,
+                &thread_ready,
+            );
+            signal_ready(&thread_ready, Err("render loop stopped".into()));
+            if let Err(e) = result {
+                err_slot(&thread_errors, e);
+            }
+        })
+        .ok();
+
+    RenderWorker { stop, wake, join, ready }
+}
+
+fn render_loop(
+    mpv: &Arc<Mpv>,
+    surface: &NativeSurface,
+    wake: &Arc<Wake>,
+    stop: &Arc<AtomicBool>,
+    pool: &Arc<PlanePool>,
+    budget: &Arc<AtomicU8>,
+    ready: &RenderReady,
+) -> Result<(), String> {
+    use libmpv2_sys as sys;
+
+    // A dedicated client handle for the render context. It shares the player core with the
+    // handle the UI uses for commands and property reads.
+    let client = mpv
+        .create_client(Some("rune-mpv-render"))
+        .map_err(|e| format!("mpv render client: {e}"))?;
+
+    let mut api = *b"sw\0";
+    let mut params = [
+        render_param(
+            sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+            api.as_mut_ptr() as *mut c_void,
+        ),
+        render_param(0, ptr::null_mut()),
+    ];
+
+    let mut rc: *mut sys::mpv_render_context = ptr::null_mut();
+    let create_err = unsafe {
+        sys::mpv_render_context_create(&mut rc, client.ctx.as_ptr(), params.as_mut_ptr())
+    };
+    if create_err < 0 || rc.is_null() {
+        return Err(format!("mpv software render context: error {create_err}"));
+    }
+
+    // The callback only flips an atomic and notifies the condvar — no mpv calls allowed here.
+    unsafe {
+        sys::mpv_render_context_set_update_callback(
+            rc,
+            Some(on_mpv_update),
+            Arc::as_ptr(wake) as *mut c_void,
+        );
+    }
+
+    // The player must not open a file before the render context exists: with `vo=libmpv`
+    // mpv decides at load time whether a video output is available, and without the context
+    // already in place it silently falls back to audio-only playback.
+    signal_ready(ready, Ok(()));
+
+    let mut scratch: Option<AlignedBuf> = None;
+    let mut scratch_size = (0u32, 0u32);
+    let mut frame_id: u64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        // Wait for mpv's update callback, but never longer than one frame interval: a missed or
+        // coalesced callback must not stall the render loop, so update is polled every tick.
+        let _ = wake.wait(stop, Duration::from_millis(16));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let flags = unsafe { sys::mpv_render_context_update(rc) };
+        if flags & (sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
+            continue;
+        }
+
+        // Display size of the current video. Before the first render configures the video
+        // output, `dwidth`/`dheight` are still 0 — fall back to the coded dimensions so the
+        // first frame gets rendered (which is what configures the output in the first place).
+        let mut dw = client.get_property::<i64>("dwidth").unwrap_or(0);
+        let mut dh = client.get_property::<i64>("dheight").unwrap_or(0);
+        if dw <= 0 || dh <= 0 {
+            dw = client.get_property::<i64>("width").unwrap_or(0);
+            dh = client.get_property::<i64>("height").unwrap_or(0);
+        }
+        if dw <= 0 || dh <= 0 {
+            continue;
+        }
+        let (max_w, max_h) = match budget.load(Ordering::Relaxed) {
+            1 => (1920u32, 1080u32),
+            2 => (854u32, 480u32),
+            _ => (1280u32, 720u32),
+        };
+        let (w, h) = fit_render_size(dw as u32, dh as u32, max_w, max_h);
+
+        if scratch_size != (w, h) || scratch.is_none() {
+            scratch = Some(AlignedBuf::new(row_stride(w) * h as usize));
+            scratch_size = (w, h);
+        }
+        let buf = scratch.as_ref().expect("render buffer allocated above");
+        let stride = row_stride(w);
+
+        let mut size: [i32; 2] = [w as i32, h as i32];
+        let mut format = *b"bgr0\0";
+        let mut sw_stride: usize = stride;
+        let sw_ptr: *mut c_void = buf.ptr as *mut c_void;
+
+        let mut render_params = [
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
+                size.as_mut_ptr() as *mut c_void,
+            ),
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
+                format.as_mut_ptr() as *mut c_void,
+            ),
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
+                &mut sw_stride as *mut usize as *mut c_void,
+            ),
+            render_param(
+                sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER,
+                sw_ptr,
+            ),
+            render_param(0, ptr::null_mut()),
+        ];
+
+        let render_err = unsafe { sys::mpv_render_context_render(rc, render_params.as_mut_ptr()) };
+        if render_err < 0 {
+            // E.g. the file was closed between update and render. Try again on the next frame.
+            continue;
+        }
+
+        // Copy the padded rows into a tightly packed, pooled buffer.
+        // mpv writes "bgr0" = [B, G, R, 0] bytes; Rune's Bgrx treats the 4th byte as opaque X.
+        let row_bytes = w as usize * 4;
+        let total = row_bytes * h as usize;
+        let mut out = pool.take(total);
+        out.resize(total, 0);
+        for y in 0..h as usize {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    buf.ptr.add(y * stride),
+                    out.as_mut_ptr().add(y * row_bytes),
+                    row_bytes,
+                );
+            }
+        }
+
+        frame_id = frame_id.wrapping_add(1);
+        let frame = ByteFrame {
+            width: w,
+            height: h,
+            format: Format::Bgrx,
+            color: ColorInfo::default(),
+            planes: [out, Vec::new()],
+        };
+        // If the surface is gone or rejects the frame, the recycler returns the buffer to the pool.
+        let recycler: Arc<dyn PlaneRecycler> = pool.clone();
+        let _ = surface.push_bytes_with_recycler(frame, frame_id, recycler);
+
+        // Optional timing hint for mpv; harmless for the software renderer.
+        unsafe { sys::mpv_render_context_report_swap(rc) };
+    }
+
+    unsafe {
+        sys::mpv_render_context_set_update_callback(rc, None, ptr::null_mut());
+        sys::mpv_render_context_free(rc);
+    }
+    drop(client);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// mpv event watcher (reports playback errors to the UI)
+// ---------------------------------------------------------------------------------------------
+
+struct EventWatcher {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for EventWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_event_watcher(mpv: Arc<Mpv>, errors: Arc<Mutex<Option<String>>>) -> EventWatcher {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let join = thread::Builder::new()
+        .name("rune-mpv-events".into())
+        .spawn(move || {
+            let Ok(client) = mpv.create_client(Some("rune-mpv-events")) else {
+                return;
+            };
+            let _ = client.enable_event(libmpv2::events::mpv_event_id::EndFile);
+            while !thread_stop.load(Ordering::Acquire) {
+                match client.wait_event(0.15) {
+                    Some(Err(e)) => err_slot(&errors, format!("Playback error: {e}")),
+                    Some(Ok(_)) | None => {}
+                }
+            }
+            drop(client);
+        })
+        .ok();
+    EventWatcher { stop, join }
+}
+
+// ---------------------------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------------------------
+
+struct State {
+    // Engine handles
+    mpv: Arc<Mpv>,
+    surface: NativeSurface,
+    _render: Option<RenderWorker>,
+    _events: Option<EventWatcher>,
+    errors: Arc<Mutex<Option<String>>>,
+    waker: Option<Waker>,
+    /// Shared render-resolution cap: 0 = 720p, 1 = 1080p, 2 = 480p.
+    budget: Arc<AtomicU8>,
+
+    // Snapshot of mpv properties, refreshed in `poll`
+    idle: bool,
+    paused: bool,
+    eof: bool,
+    buffering: bool,
+    time: f64,
+    duration: f64,
+    volume: f64,
+    muted: bool,
+    speed: f64,
+    loop_file: bool,
+    has_video: bool,
+    video_w: i64,
+    video_h: i64,
+    title: String,
+    video_track: bool,
+    tracks_loaded: bool,
+    audio_tracks: Vec<Track>,
+    sub_tracks: Vec<Track>,
+    auto_sync: bool,
+    sub_scale: f64,
+
+    // UI-only state
+    panel: Panel,
+    fit_mode: u8,
+    quality: u8,
+    scrub_target: Option<f64>,
+    scrub_w: f32,
+    drag_over: bool,
+    pending_open: bool,
+    status_msg: Option<String>,
+    /// Set by headless preview scenes so `poll` doesn't overwrite the staged state.
+    preview: bool,
+}
+
+fn parse_cli_target() -> Option<String> {
+    let args = rune::extra_args();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            continue;
+        }
+        if arg.starts_with('-') {
+            // Skip a value for common flags when the target is not one of Rune's own.
+            if matches!(arg.as_str(), "--watch-later-dir" | "--script" | "--snap" | "--tree") {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        return Some(arg.clone());
+    }
+    None
+}
+
+fn state() -> State {
+    let mpv = Mpv::with_initializer(|init| {
+        // Each option is best-effort: a missing option must never prevent the player starting.
+        let _ = init.set_option("terminal", "no");
+        // Hand video output to the render API (our worker) instead of letting mpv open its own window.
+        let _ = init.set_option("vo", "libmpv");
+        let _ = init.set_option("input-default-bindings", "no");
+        let _ = init.set_option("input-vo-keyboard", "no");
+        let _ = init.set_option("osc", false);
+        let _ = init.set_option("osd-level", 0i64);
+        let _ = init.set_option("hwdec", "auto-safe");
+        let _ = init.set_option("keep-open", "yes");
+        let _ = init.set_option("audio-client-name", "Rune MPV");
+        let _ = init.set_option("title", "Rune MPV");
+        Ok(())
+    })
+    .unwrap_or_else(|e| panic!("failed to initialize libmpv: {e}"));
+
+    // A few runtime defaults after init (same best-effort rule).
+    let _ = mpv.set_property("pause", false);
+    let _ = mpv.set_property("volume", 100.0f64);
+    let _ = mpv.set_property("mute", false);
+
+    let mpv = Arc::new(mpv);
+    let surface = NativeSurface::new();
+    let errors = Arc::new(Mutex::new(None));
+    let budget = Arc::new(AtomicU8::new(0));
+
+    let render = spawn_render_worker(
+        Arc::clone(&mpv),
+        surface.clone(),
+        Arc::clone(&errors),
+        Arc::clone(&budget),
+    );
+    let events = spawn_event_watcher(Arc::clone(&mpv), Arc::clone(&errors));
+
+    let target = parse_cli_target();
+
+    let mut state = State {
+        mpv,
+        surface,
+        _render: Some(render),
+        _events: Some(events),
+        errors,
+        waker: None,
+        budget,
+        idle: true,
+        paused: false,
+        eof: false,
+        buffering: false,
+        time: 0.0,
+        duration: 0.0,
+        volume: 100.0,
+        muted: false,
+        speed: 1.0,
+        loop_file: false,
+        has_video: false,
+        video_w: 0,
+        video_h: 0,
+        title: "Nothing playing".into(),
+        video_track: false,
+        tracks_loaded: false,
+        audio_tracks: Vec::new(),
+        sub_tracks: Vec::new(),
+        auto_sync: true,
+        sub_scale: 1.0,
+        panel: Panel::None,
+        fit_mode: 0,
+        quality: 0,
+        scrub_target: None,
+        scrub_w: 720.0,
+        drag_over: false,
+        pending_open: false,
+        status_msg: None,
+        preview: false,
+    };
+
+    // Make sure the software render context is live *before* the first file is opened.
+    if let Some(render) = state._render.as_ref() {
+        wait_render_ready(&render.ready);
+    }
+
+    if let Some(target) = target {
+        state.open_path(PathBuf::from(target));
+    }
+    state
+}
+
+fn setup(s: &mut State, waker: Waker) {
+    s.waker = Some(waker.clone());
+    s.surface.set_waker(waker);
+}
+
+fn read_tracks(mpv: &Mpv) -> Tracks {
+    let mut out = Tracks::default();
+    let Ok(count) = mpv.get_property::<i64>("track-list/count") else {
+        return out;
+    };
+    out.loaded = true;
+    for i in 0..count.max(0) {
+        let ty = mpv
+            .get_property::<String>(&format!("track-list/{i}/type"))
+            .unwrap_or_default();
+        let id = mpv
+            .get_property::<i64>(&format!("track-list/{i}/id"))
+            .unwrap_or(0);
+        let selected = mpv
+            .get_property::<bool>(&format!("track-list/{i}/selected"))
+            .unwrap_or(false);
+        let title = mpv
+            .get_property::<String>(&format!("track-list/{i}/title"))
+            .unwrap_or_default();
+        let lang = mpv
+            .get_property::<String>(&format!("track-list/{i}/lang"))
+            .unwrap_or_default();
+        let external = mpv
+            .get_property::<bool>(&format!("track-list/{i}/external"))
+            .unwrap_or(false);
+        let albumart = mpv
+            .get_property::<bool>(&format!("track-list/{i}/albumart"))
+            .unwrap_or(false);
+        let label = if !title.trim().is_empty() {
+            title
+        } else if !lang.trim().is_empty() {
+            lang.to_uppercase()
+        } else if external {
+            format!("External {id}")
+        } else if ty == "video" {
+            format!("Video {id}")
+        } else {
+            format!("Track {id}")
+        };
+        match ty.as_str() {
+            "audio" => out.audio.push(Track { id, label, selected }),
+            "sub" => out.subs.push(Track { id, label, selected }),
+            "video" if !albumart => out.video = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+impl State {
+    fn open_path(&mut self, path: PathBuf) {
+        self.preview = false;
+        let target = path.to_string_lossy().into_owned();
+        if target.is_empty() {
+            return;
+        }
+        let name = file_name_of(&target);
+        // New file should always start playing, even if the previous one was paused.
+        let _ = self.mpv.set_property("pause", false);
+        match self.mpv.command("loadfile", &[&target, "replace"]) {
+            Ok(()) => {
+                self.status_msg = None;
+                self.scrub_target = None;
+                self.pending_open = true;
+                self.eof = false;
+                self.idle = false;
+                self.paused = false;
+                self.has_video = false;
+                self.video_track = false;
+                self.tracks_loaded = false;
+                self.video_w = 0;
+                self.video_h = 0;
+                self.time = 0.0;
+                self.duration = 0.0;
+                self.title = name;
+                self.audio_tracks.clear();
+                self.sub_tracks.clear();
+                self.panel = Panel::None;
+            }
+            Err(e) => {
+                self.pending_open = false;
+                self.status_msg = Some(format!("Could not open {name}: {e}"));
+            }
+        }
+    }
+
+    fn seek(&self, secs: f64, fast: bool) {
+        if self.idle {
+            return;
+        }
+        let t = secs.max(0.0);
+        let target = format!("{t:.3}");
+        let mode = if fast { "absolute+keyframes" } else { "absolute+exact" };
+        let _ = self.mpv.command("seek", &[&target, mode]);
+    }
+
+    fn nudge(&mut self, delta: f64) {
+        if self.idle || self.duration <= 0.0 {
+            return;
+        }
+        let target = (self.time + delta).clamp(0.0, self.duration);
+        self.seek(target, false);
+        self.time = target;
+    }
+
+    fn toggle_play(&mut self) {
+        if self.idle {
+            return;
+        }
+        if self.eof {
+            self.seek(0.0, false);
+            let _ = self.mpv.set_property("pause", false);
+            self.eof = false;
+            self.paused = false;
+            self.time = 0.0;
+            return;
+        }
+        let next_paused = !self.paused;
+        let _ = self.mpv.set_property("pause", next_paused);
+        self.paused = next_paused;
+    }
+
+    fn set_volume(&mut self, v: f64) {
+        let v = v.clamp(0.0, 100.0);
+        let _ = self.mpv.set_property("volume", v);
+        self.volume = v;
+        if self.muted && v > 0.0 {
+            let _ = self.mpv.set_property("mute", false);
+            self.muted = false;
+        }
+    }
+
+    fn change_volume(&mut self, delta: f64) {
+        self.set_volume(self.volume + delta);
+    }
+
+    fn toggle_mute(&mut self) {
+        let next = !self.muted;
+        let _ = self.mpv.set_property("mute", next);
+        self.muted = next;
+    }
+
+    fn set_speed(&mut self, v: f64) {
+        let _ = self.mpv.set_property("speed", v);
+        self.speed = v;
+    }
+
+    fn nearest_speed_index(&self) -> usize {
+        let mut idx = 0;
+        let mut best = f64::MAX;
+        for (i, s) in SPEEDS.iter().enumerate() {
+            let d = (self.speed - *s).abs();
+            if d < best {
+                best = d;
+                idx = i;
+            }
+        }
+        idx
+    }
+
+    fn cycle_speed(&mut self) {
+        let next = SPEEDS[(self.nearest_speed_index() + 1) % SPEEDS.len()];
+        self.set_speed(next);
+    }
+
+    fn step_speed(&mut self, dir: i32) {
+        let idx = self.nearest_speed_index();
+        let next = if dir > 0 {
+            (idx + 1).min(SPEEDS.len() - 1)
+        } else {
+            idx.saturating_sub(1)
+        };
+        self.set_speed(SPEEDS[next]);
+    }
+
+    fn toggle_loop(&mut self) {
+        let next = !self.loop_file;
+        let _ = self
+            .mpv
+            .set_property("loop-file", if next { "inf" } else { "no" });
+        self.loop_file = next;
+    }
+
+    fn cycle_quality(&mut self) {
+        self.quality = (self.quality + 1) % 3;
+        self.budget.store(self.quality, Ordering::Relaxed);
+    }
+
+    fn cycle_fit(&mut self) {
+        self.fit_mode = (self.fit_mode + 1) % 3;
+    }
+
+    fn select_audio(&mut self, id: i64) {
+        if self.idle {
+            return;
+        }
+        let ids = id.to_string();
+        let _ = self.mpv.set_property("aid", ids.as_str());
+        for t in &mut self.audio_tracks {
+            t.selected = t.id == id;
+        }
+    }
+
+    fn select_sub(&mut self, id: Option<i64>) {
+        if self.idle {
+            return;
+        }
+        match id {
+            Some(id) => {
+                let ids = id.to_string();
+                let _ = self.mpv.set_property("sid", ids.as_str());
+            }
+            None => {
+                let _ = self.mpv.set_property("sid", "no");
+            }
+        }
+        for t in &mut self.sub_tracks {
+            t.selected = Some(t.id) == id;
+        }
+    }
+
+    fn toggle_auto_sync(&mut self) {
+        let next = !self.auto_sync;
+        let _ = self
+            .mpv
+            .set_property("sub-auto", if next { "exact" } else { "no" });
+        self.auto_sync = next;
+    }
+
+    fn cycle_sub_scale(&mut self) {
+        let mut idx = 0;
+        let mut best = f64::MAX;
+        for (i, s) in SUB_SCALES.iter().enumerate() {
+            let d = (self.sub_scale - *s).abs();
+            if d < best {
+                best = d;
+                idx = i;
+            }
+        }
+        let next = SUB_SCALES[(idx + 1) % SUB_SCALES.len()];
+        let _ = self.mpv.set_property("sub-scale", next);
+        self.sub_scale = next;
+    }
+
+    fn add_subtitle(&mut self, path: PathBuf) {
+        let target = path.to_string_lossy().into_owned();
+        if let Err(e) = self.mpv.command("sub-add", &[&target, "select"]) {
+            self.status_msg = Some(format!("Could not load subtitle: {e}"));
+        } else {
+            self.status_msg = None;
+        }
+    }
+
+    fn refresh(&mut self) -> bool {
+        if self.preview {
+            return false;
+        }
+        let mut changed = false;
+
+        let idle = self.mpv.get_property::<bool>("idle-active").unwrap_or(true);
+        changed |= set_if_changed(&mut self.idle, idle);
+
+        let paused = self.mpv.get_property::<bool>("pause").unwrap_or(true);
+        changed |= set_if_changed(&mut self.paused, paused);
+
+        let eof = self.mpv.get_property::<bool>("eof-reached").unwrap_or(false);
+        changed |= set_if_changed(&mut self.eof, eof);
+
+        let buffering = self
+            .mpv
+            .get_property::<bool>("paused-for-cache")
+            .unwrap_or(false);
+        changed |= set_if_changed(&mut self.buffering, buffering);
+
+        let time = self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        let duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        let duration = if duration.is_finite() { duration.max(0.0) } else { 0.0 };
+        // `time-pos` ticks continuously while playing, so compare with a small tolerance.
+        if (self.time - time).abs() > 1e-4 {
+            self.time = time;
+            changed = true;
+        }
+        if (self.duration - duration).abs() > 1e-4 {
+            self.duration = duration;
+            changed = true;
+        }
+
+        let volume = self.mpv.get_property::<f64>("volume").unwrap_or(100.0);
+        changed |= set_if_changed(&mut self.volume, volume.clamp(0.0, 100.0));
+
+        let muted = self.mpv.get_property::<bool>("mute").unwrap_or(false);
+        changed |= set_if_changed(&mut self.muted, muted);
+
+        let speed = self.mpv.get_property::<f64>("speed").unwrap_or(1.0);
+        if (self.speed - speed).abs() > 1e-4 && speed.is_finite() {
+            self.speed = speed;
+            changed = true;
+        }
+
+        let loop_file = self
+            .mpv
+            .get_property::<String>("loop-file")
+            .map(|v| v != "no")
+            .unwrap_or(false);
+        changed |= set_if_changed(&mut self.loop_file, loop_file);
+
+        let mut dw = self.mpv.get_property::<i64>("dwidth").unwrap_or(0);
+        let mut dh = self.mpv.get_property::<i64>("dheight").unwrap_or(0);
+        if dw <= 0 || dh <= 0 {
+            dw = self.mpv.get_property::<i64>("width").unwrap_or(0);
+            dh = self.mpv.get_property::<i64>("height").unwrap_or(0);
+        }
+
+        // Track list (audio / subtitle selection, and whether the file has a real video track).
+        let tracks = if idle { Tracks::default() } else { read_tracks(&self.mpv) };
+        let tracks_loaded = tracks.loaded;
+        let video_track = tracks.video;
+        let has_video = dw > 0 && dh > 0 && video_track;
+        changed |= set_if_changed(&mut self.has_video, has_video);
+        changed |= set_if_changed(&mut self.video_w, dw.max(0));
+        changed |= set_if_changed(&mut self.video_h, dh.max(0));
+        if tracks.audio != self.audio_tracks {
+            self.audio_tracks = tracks.audio;
+            changed = true;
+        }
+        if tracks.subs != self.sub_tracks {
+            self.sub_tracks = tracks.subs;
+            changed = true;
+        }
+        changed |= set_if_changed(&mut self.video_track, video_track);
+        changed |= set_if_changed(&mut self.tracks_loaded, tracks_loaded);
+
+        let auto_sync = self
+            .mpv
+            .get_property::<String>("sub-auto")
+            .map(|v| v != "no")
+            .unwrap_or(true);
+        changed |= set_if_changed(&mut self.auto_sync, auto_sync);
+
+        let sub_scale = self.mpv.get_property::<f64>("sub-scale").unwrap_or(1.0);
+        if sub_scale > 0.0 && (self.sub_scale - sub_scale).abs() > 1e-4 {
+            self.sub_scale = sub_scale;
+            changed = true;
+        }
+
+        let path = self.mpv.get_property::<String>("path").unwrap_or_default();
+        let media_title = self
+            .mpv
+            .get_property::<String>("media-title")
+            .unwrap_or_default();
+        let title = if idle {
+            "Nothing playing".to_string()
+        } else if !media_title.is_empty() {
+            media_title
+        } else if !path.is_empty() {
+            file_name_of(&path)
+        } else if self.pending_open {
+            "Opening…".to_string()
+        } else {
+            "Untitled".to_string()
+        };
+        changed |= set_if_changed(&mut self.title, title);
+
+        if idle {
+            self.pending_open = false;
+        } else if has_video {
+            // Video is configured: switch from the splash screen to the player.
+            self.pending_open = false;
+        } else if self.pending_open && duration > 0.0 && tracks_loaded && !video_track {
+            // Audio-only file: no video track, safe to leave the splash screen.
+            self.pending_open = false;
+            changed = true;
+        }
+
+        if let Some(msg) = take_slot(&self.errors) {
+            self.status_msg = Some(msg);
+            self.pending_open = false;
+            changed = true;
+        }
+
+        changed
+    }
+}
+
+fn set_if_changed<T: PartialEq>(dst: &mut T, value: T) -> bool {
+    if *dst != value {
+        *dst = value;
+        true
+    } else {
+        false
+    }
+}
+
+fn take_slot(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
+    let changed = s.refresh();
+    if !s.preview && !s.idle && !s.paused {
+        // Keep the clock/scrub bar moving even for audio-only playback (no video frames).
+        tx.wake_after(Duration::from_millis(33));
+    }
+    changed
+}
+
+fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let text = match &event.key {
+        Key::Text(t) => Some(t.as_str()),
+        _ => None,
+    };
+
+    // Primary-modifier shortcuts (Cmd on macOS, Ctrl elsewhere).
+    if event.mods.cmd {
+        if let Some(t) = text {
+            if t.eq_ignore_ascii_case("o") {
+                open_dialog(s, tx);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    match &event.key {
+        Key::Text(t) if t == " " => {
+            if s.idle {
+                open_dialog(s, tx);
+            } else {
+                s.toggle_play();
+            }
+        }
+        Key::Text(t) if t.eq_ignore_ascii_case("m") => s.toggle_mute(),
+        Key::Text(t) if t.eq_ignore_ascii_case("f") => tx.toggle_full_screen(),
+        Key::Text(t) if t.eq_ignore_ascii_case("l") => s.toggle_loop(),
+        Key::Text(t) if t.eq_ignore_ascii_case("o") => open_dialog(s, tx),
+        Key::Text(t) if t.eq_ignore_ascii_case("s") => s.cycle_speed(),
+        Key::Text(t) if t == "<" || t == "[" => s.step_speed(-1),
+        Key::Text(t) if t == ">" || t == "]" => s.step_speed(1),
+        Key::Text(t) if t.eq_ignore_ascii_case("c") => {
+            s.panel = toggle_panel(s.panel, Panel::Audio);
+        }
+        Key::Text(t) if t == "0" => {
+            s.seek(0.0, false);
+            s.time = 0.0;
+            s.eof = false;
+        }
+        Key::Text(t) if t == "," => {
+            let _ = s.mpv.command("frame-back-step", &[]);
+        }
+        Key::Text(t) if t == "." => {
+            let _ = s.mpv.command("frame-step", &[]);
+        }
+        Key::Left => s.nudge(-SEEK_STEP),
+        Key::Right => s.nudge(SEEK_STEP),
+        Key::Up => s.change_volume(VOLUME_STEP),
+        Key::Down => s.change_volume(-VOLUME_STEP),
+        Key::Escape => {
+            if s.panel != Panel::None {
+                s.panel = Panel::None;
+            } else {
+                tx.set_full_screen(false);
+            }
+            return true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small formatting helpers
+// ---------------------------------------------------------------------------------------------
+
+fn white(a: f32) -> Color {
+    Color::WHITE.alpha(a)
+}
+
+fn black(a: f32) -> Color {
+    Color::BLACK.alpha(a)
+}
+
+fn glass() -> Color {
+    Color::srgb(0x111218).alpha(0.80)
+}
+
+/// Warm "ember" accent used for the ambient glows, active toggles and artwork tiles.
+fn ember() -> Color {
+    Color::srgb(0xe5a25e)
+}
+
+fn fmt_time(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "0:00".into();
+    }
+    let total = secs.floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn fmt_speed(v: f64) -> String {
+    let mut s = format!("{v:.2}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    format!("{s}x")
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Display title with a trailing media extension stripped ("Movie.mp4" → "Movie").
+fn pretty_title(raw: &str) -> String {
+    if let Some(dot) = raw.rfind('.') {
+        let ext = &raw[dot + 1..];
+        if MEDIA_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            let stem = raw[..dot].trim();
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn file_ext_of(raw: &str) -> String {
+    Path::new(raw)
+        .extension()
+        .map(|e| e.to_string_lossy().to_uppercase())
+        .unwrap_or_default()
+}
+
+fn source_resolution(w: i64, h: i64) -> String {
+    if w <= 0 || h <= 0 {
+        return "—".into();
+    }
+    if h >= 2000 {
+        "4K".into()
+    } else if h >= 1000 {
+        "1080p".into()
+    } else if h >= 700 {
+        "720p".into()
+    } else if h >= 400 {
+        "480p".into()
+    } else {
+        format!("{h}p")
+    }
+}
+
+fn quality_label(q: u8) -> &'static str {
+    match q {
+        1 => "1080p",
+        2 => "480p",
+        _ => "720p",
+    }
+}
+
+fn fit_of(mode: u8) -> SurfaceFit {
+    match mode {
+        1 => SurfaceFit::Fill,
+        2 => SurfaceFit::Stretch,
+        _ => SurfaceFit::Fit,
+    }
+}
+
+fn fit_label(mode: u8) -> &'static str {
+    match mode {
+        1 => "Fill",
+        2 => "Stretch",
+        _ => "Fit",
+    }
+}
+
+fn toggle_panel(current: Panel, next: Panel) -> Panel {
+    if current == next {
+        Panel::None
+    } else {
+        next
+    }
+}
+
+/// Local wall-clock time `remaining` seconds from now, e.g. "Ends at 12:27 AM".
+fn ends_at(remaining: f64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let t = (now + remaining.max(0.0).round() as i64) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if !ok {
+        return String::new();
+    }
+    let h = tm.tm_hour;
+    let m = tm.tm_min;
+    let ampm = if h < 12 { "AM" } else { "PM" };
+    let h12 = match h % 12 {
+        0 => 12,
+        v => v,
+    };
+    format!("Ends at {h12}:{m:02} {ampm}")
+}
+
+fn open_dialog(_s: &mut State, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Open media".into(),
+        ..Default::default()
+    }
+    .filter("Media files", MEDIA_EXTENSIONS);
+    tx.open_file(options, |s: &mut State, result, _| match result {
+        Ok(Some(path)) => s.open_path(path),
+        Ok(None) => {}
+        Err(e) => s.status_msg = Some(format!("Open dialog failed: {e}")),
+    });
+}
+
+fn open_subtitle_dialog(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Load subtitle".into(),
+        ..Default::default()
+    }
+    .filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sub"]);
+    tx.open_file(options, |s: &mut State, result, _| match result {
+        Ok(Some(path)) => s.add_subtitle(path),
+        Ok(None) => {}
+        Err(e) => s.status_msg = Some(format!("Subtitle dialog failed: {e}")),
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reusable UI pieces
+// ---------------------------------------------------------------------------------------------
+
+fn glass_circle(key: &str, glyph: &'static Icon, icon_size: f32, a11y: impl Into<String>) -> El {
+    el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(42.0, 42.0)
+        .center()
+        .radius(21.0)
+        .fill(black(0.38))
+        .hover(white(0.16))
+        .press(white(0.24))
+        .border(1.0, white(0.12))
+        .child(icon(glyph, icon_size).color(Color::WHITE))
+}
+
+/// 42-point circular icon button. Open panels use a solid white circle with a dark glyph, just
+/// like the reference player; toggles such as Loop use a tinted accent state.
+fn icon_button(
+    key: &str,
+    glyph: &'static Icon,
+    a11y: impl Into<String>,
+    active: bool,
+    solid_when_active: bool,
+    icon_size: f32,
+    accent: Color,
+) -> El {
+    let (fill, tint) = if active && solid_when_active {
+        (Color::WHITE, DARK_INK)
+    } else if active {
+        (accent.alpha(0.22), accent)
+    } else {
+        (Color::TRANSPARENT, white(0.95))
+    };
+    let hover = if active && solid_when_active {
+        white(0.92)
+    } else if active {
+        accent.alpha(0.32)
+    } else {
+        white(0.10)
+    };
+    let press = if active && solid_when_active {
+        white(0.82)
+    } else if active {
+        accent.alpha(0.40)
+    } else {
+        white(0.17)
+    };
+    let mut b = el().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(42.0, 42.0)
+        .center()
+        .radius(21.0)
+        .fill(fill)
+        .hover(hover)
+        .press(press)
+        .child(icon(glyph, icon_size).color(tint));
+    if active && !solid_when_active {
+        b = b.border(1.0, accent.alpha(0.55));
+    }
+    b
+}
+
+fn primary_pill(key: &str, glyph: &'static Icon, caption: &'static str, a11y: &'static str) -> El {
+    row().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .items_center()
+        .gap(8.0)
+        .px(22.0)
+        .py(12.0)
+        .radius(999.0)
+        .fill(Color::WHITE)
+        .hover(white(0.90))
+        .press(white(0.80))
+        .child(icon(glyph, 18.0).color(DARK_INK))
+        .child(text(caption).font(BTN_STYLE).color(DARK_INK))
+}
+
+fn keycap(label: &'static str) -> El {
+    el().px(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(white(0.12))
+        .child(text(label).font(TINY).color(white(0.8)))
+}
+
+fn hint_pair(key: &'static str, label: &'static str) -> El {
+    row().items_center()
+        .gap(6.0)
+        .child(keycap(key))
+        .child(text(label).font(HINT).color(white(0.42)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Top & bottom chrome
+// ---------------------------------------------------------------------------------------------
+
+fn top_bar(s: &State, accent: Color) -> El {
+    let idle = s.idle && !s.pending_open;
+    let title = if idle {
+        "Rune MPV".to_string()
+    } else {
+        ellipsize(&pretty_title(&s.title), 34)
+    };
+    let res = source_resolution(s.video_w, s.video_h);
+    let state_label = if s.drag_over {
+        "Drop to open".to_string()
+    } else if idle {
+        "Local media player".to_string()
+    } else {
+        let st = if s.pending_open && !s.has_video && s.video_track {
+            "Starting playback"
+        } else if s.buffering {
+            "Buffering"
+        } else if s.eof {
+            "Finished"
+        } else if s.paused {
+            "Paused"
+        } else {
+            "Playing"
+        };
+        if res == "—" {
+            st.to_string()
+        } else {
+            format!("{st} · {res}")
+        }
+    };
+
+    row().key("top-bar")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(132.0)
+        .px(26.0)
+        .pt(18.0)
+        .gap(14.0)
+        .items_center()
+        .gradient(black(0.82), black(0.0))
+        .on_press(|_s: &mut State| {})
+        .child(
+            glass_circle("open-top", &icons::ARROW_LEFT, 19.0, "Open a media file")
+                .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
+        )
+        .child(el().size(1.0, 32.0).fill(white(0.16)))
+        .child(
+            col().key("title-block")
+                .grow(1.0)
+                .gap(1.0)
+                .child(text(state_label).font(META).color(white(0.62)))
+                .child(text(title).font(DISPLAY).color(Color::WHITE)),
+        )
+        .child(el().size(1.0, 32.0).fill(white(0.16)))
+        .child(
+            row().key("brand")
+                .items_center()
+                .child(icon(&icons::FILM, 17.0).color(accent))
+                .child(
+                    text(" rune mpv.")
+                        .font(BRAND_STYLE)
+                        .color(Color::WHITE),
+                ),
+        )
+}
+
+fn scrub_bar(s: &State, _accent: Color) -> El {
+    let duration = if s.duration.is_finite() && s.duration > 0.0 {
+        s.duration
+    } else {
+        0.0
+    };
+    let shown = s.scrub_target.unwrap_or(s.time).clamp(0.0, duration.max(0.0));
+    let progress = if duration > 0.0 {
+        (shown / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let w = s.scrub_w.max(KNOB * 2.0);
+    let travel = w - KNOB;
+    let fill_w = KNOB * 0.5 + progress * travel;
+    let remaining = (duration - shown).max(0.0);
+    let step = if duration > 0.0 {
+        (duration / 20.0).clamp(1.0, 30.0)
+    } else {
+        1.0
+    };
+    let a11y = format!("{} / {}", fmt_time(shown), fmt_time(duration));
+
+    row().key("seek-row")
+        .w_full()
+        .items_center()
+        .gap(14.0)
+        .child(
+            text(fmt_time(shown))
+                .key("time-current")
+                .w(58.0)
+                .font(TIME_STYLE)
+                .color(Color::WHITE),
+        )
+        .child(
+            el().key("seek")
+                .role("slider")
+                .label("Playback position")
+                .range_value(shown, 0.0, duration.max(1e-6))
+                .range_step(step)
+                .a11y_value(a11y)
+                .grow(1.0)
+                .h(SCRUB_H)
+                .on_layout(|s: &mut State, [_, _, width, _]| {
+                    if (s.scrub_w - width).abs() > 0.5 {
+                        s.scrub_w = width;
+                    }
+                })
+                .on_step(move |s: &mut State, steps: i32, _| {
+                    if s.duration > 0.0 {
+                        let next = (s.time + steps as f64 * step).clamp(0.0, s.duration);
+                        s.seek(next, false);
+                        s.time = next;
+                    }
+                })
+                .on_set_value(|s: &mut State, value: f64, _| {
+                    if s.duration > 0.0 {
+                        let next = value.clamp(0.0, s.duration);
+                        s.seek(next, false);
+                        s.time = next;
+                    }
+                })
+                .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                    if s.duration <= 0.0 {
+                        return;
+                    }
+                    let w = d.w.max(KNOB * 2.0);
+                    let travel = w - KNOB;
+                    let frac = ((d.x - KNOB * 0.5) / travel).clamp(0.0, 1.0) as f64;
+                    let target = frac * s.duration;
+                    match d.phase {
+                        Phase::Down => {
+                            d.data = s.time as f32;
+                            s.scrub_target = Some(target);
+                            s.seek(target, true);
+                            tx.instant();
+                        }
+                        Phase::Move => {
+                            s.scrub_target = Some(target);
+                            s.seek(target, true);
+                            tx.instant();
+                        }
+                        Phase::Up => {
+                            s.scrub_target = None;
+                            let final_time = if d.cancelled() {
+                                f64::from(d.data)
+                            } else {
+                                target
+                            };
+                            s.seek(final_time, false);
+                            s.time = final_time;
+                            tx.instant();
+                        }
+                    }
+                })
+                .child(
+                    el().key("seek-track")
+                        .size(w, TRACK_H)
+                        .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
+                        .radius(TRACK_H / 2.0)
+                        .fill(white(0.22))
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key("seek-fill")
+                        .size(fill_w, TRACK_H)
+                        .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
+                        .radius(TRACK_H / 2.0)
+                        .fill(white(0.94))
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().key("seek-knob")
+                        .size(KNOB, KNOB)
+                        .absolute(progress * travel, (SCRUB_H - KNOB) / 2.0)
+                        .radius(KNOB / 2.0)
+                        .fill(Color::WHITE)
+                        .shadow(0.0, 4.0, black(0.5))
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            text(format!("-{}", fmt_time(remaining)))
+                .key("time-remaining")
+                .w(58.0)
+                .align(rune::Align::End)
+                .font(TIME_STYLE)
+                .color(white(0.8)),
+        )
+}
+
+fn volume_slider(s: &State) -> El {
+    let vol = (s.volume / 100.0).clamp(0.0, 1.0) as f32;
+    let travel = VOL_W - KNOB;
+    let fill_color = if s.muted { white(0.35) } else { white(0.90) };
+    el().key("volume")
+        .role("slider")
+        .label("Volume")
+        .range_value(s.volume, 0.0, 100.0)
+        .range_step(VOLUME_STEP)
+        .a11y_value(format!("{:.0}%", s.volume))
+        .size(VOL_W, VOL_H)
+        .on_step(|s: &mut State, steps: i32, _| {
+            s.set_volume(s.volume + steps as f64 * VOLUME_STEP);
+        })
+        .on_set_value(|s: &mut State, value: f64, _| s.set_volume(value))
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            let w = d.w.max(KNOB * 2.0);
+            let travel = w - KNOB;
+            let frac = ((d.x - KNOB * 0.5) / travel).clamp(0.0, 1.0) as f64;
+            s.set_volume(frac * 100.0);
+            tx.instant();
+        })
+        .child(
+            el().key("volume-track")
+                .size(VOL_W, TRACK_H)
+                .absolute(0.0, (VOL_H - TRACK_H) / 2.0)
+                .radius(TRACK_H / 2.0)
+                .fill(white(0.22))
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("volume-fill")
+                .size(KNOB * 0.5 + vol * travel, TRACK_H)
+                .absolute(0.0, (VOL_H - TRACK_H) / 2.0)
+                .radius(TRACK_H / 2.0)
+                .fill(fill_color)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("volume-knob")
+                .size(KNOB, KNOB)
+                .absolute(vol * travel, (VOL_H - KNOB) / 2.0)
+                .radius(KNOB / 2.0)
+                .fill(Color::WHITE)
+                .a11y_hidden(),
+        )
+}
+
+fn center_status(s: &State) -> String {
+    if s.eof {
+        return "Finished".into();
+    }
+    if s.buffering {
+        return "Buffering…".into();
+    }
+    if s.idle {
+        return String::new();
+    }
+    if s.duration > 0.0 {
+        let remaining = (s.duration - s.time).max(0.0);
+        if remaining > 0.5 {
+            return ends_at(remaining);
+        }
+        return "Ended".into();
+    }
+    if s.pending_open {
+        return "Starting playback".into();
+    }
+    if s.paused {
+        return "Paused".into();
+    }
+    String::new()
+}
+
+fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
+    let has_media = !s.idle;
+    let playing_now = !s.paused && !s.eof && !s.idle;
+    let play_icon = if playing_now { &icons::PAUSE_SOLID } else { &icons::PLAY_SOLID };
+    let play_label = if s.idle {
+        "Open a media file"
+    } else if s.paused || s.eof {
+        "Play"
+    } else {
+        "Pause"
+    };
+    let play = el().key("play")
+        .role("button")
+        .label(play_label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(46.0, 46.0)
+        .center()
+        .radius(23.0)
+        .fill(Color::TRANSPARENT)
+        .hover(white(0.12))
+        .press(white(0.20))
+        .child(icon(play_icon, 30.0).color(if has_media { Color::WHITE } else { white(0.55) }))
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.idle {
+                open_dialog(s, tx);
+            } else {
+                s.toggle_play();
+            }
+        });
+
+    let back = icon_button("back-10", &icons::REPLAY_10, "Back 10 seconds", false, false, 23.0, accent)
+        .on_press(|s: &mut State| s.nudge(-SEEK_STEP));
+    let forward =
+        icon_button("forward-10", &icons::FORWARD_10, "Forward 10 seconds", false, false, 23.0, accent)
+            .on_press(|s: &mut State| s.nudge(SEEK_STEP));
+
+    let vol_icon = if s.muted || s.volume <= 0.0 {
+        &icons::VOLUME_X
+    } else if s.volume < 50.0 {
+        &icons::VOLUME_1
+    } else {
+        &icons::VOLUME_2
+    };
+    let vol_btn = icon_button(
+        "volume-btn",
+        vol_icon,
+        if s.muted { "Unmute" } else { "Mute" },
+        false,
+        false,
+        21.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.toggle_mute());
+
+    let left = row().key("transport-left")
+        .items_center()
+        .gap(2.0)
+        .child(play)
+        .child(back)
+        .child(forward)
+        .child(vol_btn)
+        .child(volume_slider(s));
+
+    let center_text = center_status(s);
+    let center = row().key("transport-center")
+        .grow(1.0)
+        .justify_center()
+        .items_center()
+        .child(text(center_text).font(BODY_S).color(white(0.82)));
+
+    let loop_btn = icon_button(
+        "loop",
+        &icons::REPEAT,
+        if s.loop_file { "Loop file: on" } else { "Loop file: off" },
+        s.loop_file,
+        false,
+        20.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.toggle_loop());
+
+    let cap_btn = icon_button(
+        "captions",
+        &icons::CAPTIONS,
+        "Audio and subtitles",
+        s.panel == Panel::Audio,
+        true,
+        21.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Audio));
+
+    let speed_btn = icon_button(
+        "speed",
+        &icons::GAUGE,
+        "Playback speed",
+        s.panel == Panel::Speed,
+        true,
+        21.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Speed));
+
+    let settings_btn = icon_button(
+        "settings",
+        &icons::SLIDERS,
+        "Settings",
+        s.panel == Panel::Settings,
+        true,
+        21.0,
+        accent,
+    )
+    .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Settings));
+
+    let full_btn = icon_button(
+        "fullscreen",
+        if fullscreen { &icons::MINIMIZE } else { &icons::MAXIMIZE },
+        if fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+        false,
+        false,
+        20.0,
+        accent,
+    )
+    .on_press(|_s: &mut State, tx: &mut Tx| tx.toggle_full_screen());
+
+    let right = row().key("transport-right")
+        .items_center()
+        .gap(4.0)
+        .child(loop_btn)
+        .child(cap_btn)
+        .child(speed_btn)
+        .child(settings_btn)
+        .child(full_btn);
+
+    let controls = row().key("transport")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(left)
+        .child(center)
+        .child(right);
+
+    col().key("bottom-bar")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .gap(2.0)
+        .px(26.0)
+        .pt(104.0)
+        .pb(16.0)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0.0, black(0.0)),
+                (0.42, black(0.38)),
+                (0.74, black(0.82)),
+                (1.0, black(0.96)),
+            ],
+        )
+        .on_press(|_s: &mut State| {})
+        .child(scrub_bar(s, accent))
+        .child(controls)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Popover panels
+// ---------------------------------------------------------------------------------------------
+
+fn panel_shell(key: &str, width: f32) -> El {
+    col().key(key)
+        .pin(None, None, Some(PANEL_RIGHT), Some(PANEL_BOTTOM))
+        .w(width)
+        .gap(6.0)
+        .px(18.0)
+        .pt(14.0)
+        .pb(14.0)
+        .radius(PANEL_RADIUS)
+        .fill(glass())
+        .border(1.0, white(0.10))
+        .backdrop_blur(BackdropBlur::new(26.0).saturate(1.6).contrast(1.05))
+        .shadow(22.0, 48.0, black(0.55))
+        .on_press(|_s: &mut State| {})
+}
+
+fn close_btn() -> El {
+    el().key("panel-close")
+        .role("button")
+        .label("Close panel")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(30.0, 30.0)
+        .center()
+        .radius(15.0)
+        .fill(white(0.10))
+        .hover(white(0.18))
+        .press(white(0.26))
+        .child(icon(&icons::X, 15.0).color(Color::WHITE))
+        .on_press(|s: &mut State| s.panel = Panel::None)
+}
+
+fn panel_header(title: &'static str) -> El {
+    row().w_full()
+        .items_center()
+        .gap(8.0)
+        .child(text(title).font(PANEL_TITLE).color(Color::WHITE).grow(1.0))
+        .child(close_btn())
+}
+
+fn speed_panel(s: &State) -> El {
+    let current = s.speed;
+    let mut seg = row().key("speed-seg")
+        .w_full()
+        .items_center()
+        .gap(2.0)
+        .padding(4.0)
+        .radius(999.0)
+        .fill(white(0.08));
+
+    for &v in SPEEDS.iter() {
+        let selected = (current - v).abs() < 0.005;
+        let label = fmt_speed(v);
+        let b = el().key(format!("speed-opt-{v}"))
+            .role("button")
+            .label(format!("{} speed", fmt_speed(v)))
+            .checked(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .grow(1.0)
+            .h(32.0)
+            .center()
+            .radius(999.0)
+            .fill(if selected { Color::WHITE } else { Color::TRANSPARENT })
+            .hover(if selected { white(0.92) } else { white(0.10) })
+            .press(if selected { white(0.82) } else { white(0.18) })
+            .child(
+                text(label)
+                    .font(ROW_LABEL)
+                    .color(if selected { DARK_INK } else { white(0.86) }),
+            )
+            .on_press(move |s: &mut State| s.set_speed(v));
+        seg = seg.child(b);
+    }
+
+    let caption = if (current - 1.0).abs() < 0.005 {
+        "Normal speed"
+    } else if current < 1.0 {
+        "Slower than normal"
+    } else {
+        "Faster than normal"
+    };
+
+    panel_shell("speed-panel", PANEL_W_SPEED)
+        .child(panel_header("Playback speed"))
+        .child(
+            col().w_full()
+                .items_center()
+                .gap(2.0)
+                .pt(6.0)
+                .pb(4.0)
+                .child(text(fmt_speed(current)).font(BIG_NUMBER).color(Color::WHITE))
+                .child(text(caption).font(BODY_S).color(white(0.6))),
+        )
+        .child(seg)
+        .child(
+            row().w_full()
+                .justify_center()
+                .items_center()
+                .gap(6.0)
+                .child(text("Use").font(HINT).color(white(0.55)))
+                .child(keycap("<"))
+                .child(text("and").font(HINT).color(white(0.55)))
+                .child(keycap(">"))
+                .child(text("to adjust speed.").font(HINT).color(white(0.55))),
+        )
+}
+
+fn toggle_switch(on: bool, accent: Color) -> El {
+    let knob = el()
+        .size(15.0, 15.0)
+        .radius(7.5)
+        .fill(Color::WHITE)
+        .shadow(0.0, 3.0, black(0.35));
+    let mut tr = row()
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .px(3.5)
+        .items_center()
+        .fill(if on { accent } else { white(0.14) });
+    tr = if on { tr.justify_end() } else { tr.justify_start() };
+    tr.child(knob)
+}
+
+fn section_label(glyph: &'static Icon, title: &'static str) -> El {
+    row().w_full()
+        .items_center()
+        .gap(7.0)
+        .px(2.0)
+        .child(icon(glyph, 15.0).color(white(0.85)))
+        .child(text(title).font(META).color(white(0.85)))
+}
+
+fn track_row(key: String, label: String, selected: bool, pick: Option<Pick>) -> El {
+    let mut r = row().key(key)
+        .role("button")
+        .label(label.clone())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(11.0)
+        .py(9.0)
+        .radius(12.0)
+        .fill(if selected { white(0.11) } else { Color::TRANSPARENT })
+        .hover(if selected { white(0.14) } else { white(0.07) })
+        .press(white(0.16))
+        .child(
+            text(label)
+                .font(ROW_LABEL)
+                .color(if selected { Color::WHITE } else { white(0.82) })
+                .grow(1.0),
+        );
+    if selected {
+        r = r.child(
+            el().size(22.0, 22.0)
+                .radius(11.0)
+                .fill(Color::WHITE)
+                .center()
+                .child(icon(&icons::CHECK, 13.0).color(DARK_INK)),
+        );
+    } else {
+        r = r.child(el().size(22.0, 22.0));
+    }
+    if let Some(p) = pick {
+        r = r.on_press(move |s: &mut State| match p {
+            Pick::Audio(id) => s.select_audio(id),
+            Pick::Sub(id) => s.select_sub(id),
+        });
+    }
+    r
+}
+
+fn sub_action_row(
+    key: &'static str,
+    glyph: &'static Icon,
+    title: &'static str,
+    caption: &'static str,
+    detail: String,
+    a11y: &'static str,
+) -> El {
+    let mut txt = col()
+        .gap(1.0)
+        .grow(1.0)
+        .child(
+            text(title)
+                .font(if caption.is_empty() { BODY_M } else { BODY_S })
+                .color(Color::WHITE),
+        );
+    if !caption.is_empty() {
+        txt = txt.child(text(caption).font(TINY).color(white(0.5)));
+    }
+    let mut r = row().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .items_center()
+        .gap(9.0)
+        .px(9.0)
+        .py(8.0)
+        .radius(10.0)
+        .fill(Color::TRANSPARENT)
+        .hover(white(0.07))
+        .press(white(0.12))
+        .child(icon(glyph, 16.0).color(white(0.85)))
+        .child(txt);
+    if !detail.is_empty() {
+        r = r.child(text(detail).font(BODY_S).color(white(0.52)));
+    }
+    r
+}
+
+fn audio_panel(s: &State, accent: Color) -> El {
+    let mut audio_list = col().key("audio-list").w_full().gap(4.0);
+    if s.audio_tracks.is_empty() {
+        audio_list = audio_list.child(track_row(
+            "track-audio-default".into(),
+            "Original".into(),
+            true,
+            None,
+        ));
+    } else {
+        for (i, tr) in s.audio_tracks.iter().enumerate() {
+            audio_list = audio_list.child(track_row(
+                format!("track-audio-{i}"),
+                tr.label.clone(),
+                tr.selected,
+                Some(Pick::Audio(tr.id)),
+            ));
+        }
+    }
+
+    let sub_selected = s.sub_tracks.iter().any(|t| t.selected);
+    let mut sub_list = col().key("sub-list").w_full().gap(4.0);
+    for (i, tr) in s.sub_tracks.iter().enumerate() {
+        sub_list = sub_list.child(track_row(
+            format!("track-sub-{i}"),
+            tr.label.clone(),
+            tr.selected,
+            Some(Pick::Sub(Some(tr.id))),
+        ));
+    }
+    sub_list = sub_list.child(track_row(
+        "track-sub-off".into(),
+        "Off".into(),
+        !sub_selected,
+        Some(Pick::Sub(None)),
+    ));
+
+    let auto_hint = if sub_selected {
+        "Keep subtitles in sync with playback."
+    } else {
+        "Select a subtitle track first."
+    };
+    let auto_row = row().key("auto-sync")
+        .role("button")
+        .label("Auto-sync subtitles")
+        .checked(s.auto_sync)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(11.0)
+        .py(9.0)
+        .radius(12.0)
+        .fill(white(0.07))
+        .hover(white(0.10))
+        .press(white(0.14))
+        .child(
+            col().gap(1.0)
+                .grow(1.0)
+                .child(text("Auto-sync").font(ROW_LABEL).color(Color::WHITE))
+                .child(text(auto_hint).font(TINY).color(white(0.5))),
+        )
+        .child(toggle_switch(s.auto_sync, accent))
+        .on_press(|s: &mut State| s.toggle_auto_sync());
+
+    let left = col().key("audio-col")
+        .grow(1.0)
+        .gap(8.0)
+        .child(section_label(&icons::AUDIO_LINES, "Audio"))
+        .child(audio_list);
+
+    let style_row = sub_action_row(
+        "sub-style",
+        &icons::TYPE_ICON,
+        "Style and timing",
+        "",
+        format!("{:.0}%", s.sub_scale * 100.0),
+        "Subtitle style and timing",
+    )
+    .on_press(|s: &mut State| s.cycle_sub_scale());
+
+    let upload_row = sub_action_row(
+        "sub-upload",
+        &icons::UPLOAD,
+        "Upload a file",
+        ".srt, .vtt or .ass",
+        String::new(),
+        "Load a subtitle file",
+    )
+    .on_press(|_s: &mut State, tx: &mut Tx| open_subtitle_dialog(tx));
+
+    let subs_note = if s.sub_tracks.is_empty() {
+        "No subtitle tracks found"
+    } else {
+        "Choose a track or load a file"
+    };
+
+    let right = col().key("subs-col")
+        .grow(1.0)
+        .gap(8.0)
+        .child(section_label(&icons::CAPTIONS, "Subtitles"))
+        .child(auto_row)
+        .child(sub_list)
+        .child(
+            row().key("subs-note")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .px(4.0)
+                .py(2.0)
+                .child(icon(&icons::LOADER, 13.0).color(white(0.45)))
+                .child(text(subs_note).font(TINY).color(white(0.45))),
+        )
+        .child(el().key("subs-divider").w_full().h(1.0).fill(white(0.08)))
+        .child(style_row)
+        .child(upload_row);
+
+    panel_shell("audio-panel", PANEL_W_AUDIO)
+        .child(panel_header("Audio and subtitles"))
+        .child(
+            row().key("audio-cols")
+                .w_full()
+                .items_start()
+                .gap(16.0)
+                .child(left)
+                .child(right),
+        )
+}
+
+fn menu_row(
+    key: &str,
+    glyph: &'static Icon,
+    label: &'static str,
+    detail: String,
+    a11y: &'static str,
+) -> El {
+    row().key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .px(10.0)
+        .py(7.0)
+        .radius(12.0)
+        .fill(Color::TRANSPARENT)
+        .hover(white(0.07))
+        .press(white(0.12))
+        .child(icon(glyph, 18.0).color(white(0.88)))
+        .child(text(label).font(ROW_LABEL).color(Color::WHITE).grow(1.0))
+        .child(text(detail).font(BODY_S).color(white(0.52)))
+        .child(icon(&icons::CHEVRON_RIGHT, 15.0).color(white(0.36)))
+}
+
+fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
+    let audio_detail = s
+        .audio_tracks
+        .iter()
+        .find(|t| t.selected)
+        .map(|t| t.label.clone())
+        .unwrap_or_else(|| "Original".into());
+    let sub_detail = s
+        .sub_tracks
+        .iter()
+        .find(|t| t.selected)
+        .map(|t| t.label.clone())
+        .unwrap_or_else(|| "Off".into());
+    let res = source_resolution(s.video_w, s.video_h);
+    let raw_title = pretty_title(&s.title);
+    let title = if s.idle || raw_title.is_empty() {
+        "No media".to_string()
+    } else {
+        ellipsize(&raw_title, 24)
+    };
+    let source_line = if s.idle {
+        "mpv".to_string()
+    } else {
+        format!("mpv · {res}")
+    };
+
+    let profile = row().key("profile")
+        .role("button")
+        .label("Open a different file")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .items_center()
+        .gap(11.0)
+        .padding(7.0)
+        .radius(15.0)
+        .fill(white(0.05))
+        .hover(white(0.09))
+        .press(white(0.13))
+        .border(1.0, white(0.06))
+        .child(
+            el().size(44.0, 44.0)
+                .radius(11.0)
+                .fill(Color::srgb(0x151a2c))
+                .radial_gradient(
+                    [0.28, 0.22],
+                    44.0,
+                    [
+                        (0.0, accent.alpha(0.95)),
+                        (0.55, Color::srgb(0x3d2f78).alpha(0.9)),
+                        (1.0, Color::srgb(0x0d0e15).alpha(0.0)),
+                    ],
+                )
+                .center()
+                .child(icon(&icons::FILM, 20.0).color(white(0.92))),
+        )
+        .child(
+            col().gap(2.0)
+                .grow(1.0)
+                .child(text(title).font(ROW_LABEL).color(Color::WHITE))
+                .child(
+                    row().items_center()
+                        .gap(5.0)
+                        .child(icon(&icons::LAYERS, 12.0).color(white(0.5)))
+                        .child(text(source_line).font(TINY).color(white(0.52))),
+                ),
+        )
+        .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(white(0.4)))
+        .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx));
+
+    let quality = menu_row(
+        "set-quality",
+        &icons::MONITOR,
+        "Quality",
+        quality_label(s.quality).to_string(),
+        "Render quality",
+    )
+    .on_press(|s: &mut State| s.cycle_quality());
+
+    let audio = menu_row(
+        "set-audio",
+        &icons::CAPTIONS,
+        "Audio and subtitles",
+        format!("{audio_detail} · {sub_detail}"),
+        "Audio and subtitles",
+    )
+    .on_press(|s: &mut State| s.panel = Panel::Audio);
+
+    let speed = menu_row(
+        "set-speed",
+        &icons::GAUGE,
+        "Playback speed",
+        fmt_speed(s.speed),
+        "Playback speed",
+    )
+    .on_press(|s: &mut State| s.panel = Panel::Speed);
+
+    let picture = menu_row(
+        "set-picture",
+        &icons::IMAGE,
+        "Picture",
+        fit_label(s.fit_mode).to_string(),
+        "Picture fit mode",
+    )
+    .on_press(|s: &mut State| s.cycle_fit());
+
+    let sound_detail = if s.muted {
+        "Muted".to_string()
+    } else {
+        format!("{:.0}%", s.volume)
+    };
+    let sound = menu_row(
+        "set-sound",
+        &icons::VOLUME_2,
+        "Sound",
+        sound_detail,
+        "Sound volume and mute",
+    )
+    .on_press(|s: &mut State| s.toggle_mute());
+
+    let playback = menu_row(
+        "set-playback",
+        &icons::CLOCK,
+        "Playback",
+        if s.loop_file { "Loop on" } else { "Loop off" }.to_string(),
+        "Loop playback",
+    )
+    .on_press(|s: &mut State| s.toggle_loop());
+
+    let window = menu_row(
+        "set-window",
+        if fullscreen { &icons::MINIMIZE } else { &icons::MAXIMIZE },
+        "Window",
+        if fullscreen { "Fullscreen" } else { "Windowed" }.to_string(),
+        "Toggle fullscreen",
+    )
+    .on_press(|_s: &mut State, tx: &mut Tx| tx.toggle_full_screen());
+
+    let open = menu_row(
+        "set-open",
+        &icons::FOLDER_OPEN,
+        "Open media",
+        "Browse".to_string(),
+        "Open a media file",
+    )
+    .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx));
+
+    panel_shell("settings-panel", PANEL_W_SETTINGS)
+        .child(panel_header("Settings"))
+        .child(profile)
+        .child(quality)
+        .child(audio)
+        .child(speed)
+        .child(el().key("settings-divider").w_full().h(1.0).fill(white(0.08)))
+        .child(picture)
+        .child(sound)
+        .child(playback)
+        .child(window)
+        .child(open)
+        .child(
+            row().w_full()
+                .justify_between()
+                .items_center()
+                .px(8.0)
+                .pt(4.0)
+                .child(text("mpv engine · local file").font(TINY).color(white(0.35)))
+                .child(text("Rune UI").font(TINY).color(white(0.35))),
+        )
+}
+
+fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
+    match s.panel {
+        Panel::None => None,
+        Panel::Speed => Some(speed_panel(s)),
+        Panel::Audio => Some(audio_panel(s, accent)),
+        Panel::Settings => Some(settings_panel(s, accent, fullscreen)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backdrops, landing, splash, audio-only view
+// ---------------------------------------------------------------------------------------------
+
+/// Full-window ambient backdrop: a dark base with two soft radial glows and a bottom scrim.
+fn backdrop(key: &str, accent: Color, warm: bool) -> El {
+    let (base, glow_a, glow_b, radius_a, radius_b) = if warm {
+        (
+            Color::srgb(0x0b0809),
+            Color::srgb(0xd0874a).alpha(0.50),
+            Color::srgb(0x3a49c8).alpha(0.32),
+            560.0,
+            600.0,
+        )
+    } else {
+        (
+            Color::srgb(0x07080d),
+            accent.alpha(0.42),
+            Color::srgb(0xc17a3a).alpha(0.26),
+            620.0,
+            520.0,
+        )
+    };
+    el().key(key)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(base)
+        .child(
+            el().key("glow-a")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::TRANSPARENT)
+                .radial_gradient(
+                    [0.78, 0.10],
+                    radius_a,
+                    [
+                        (0.0, glow_a),
+                        (0.45, glow_a.alpha(glow_a.a * 0.32)),
+                        (1.0, glow_a.alpha(0.0)),
+                    ],
+                ),
+        )
+        .child(
+            el().key("glow-b")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::TRANSPARENT)
+                .radial_gradient(
+                    [0.10, 0.96],
+                    radius_b,
+                    [
+                        (0.0, glow_b),
+                        (0.50, glow_b.alpha(glow_b.a * 0.30)),
+                        (1.0, glow_b.alpha(0.0)),
+                    ],
+                ),
+        )
+        .child(
+            el().key("scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::TRANSPARENT)
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [(0.0, black(0.10)), (0.45, black(0.16)), (1.0, black(0.66))],
+                ),
+        )
+}
+
+fn landing(accent: Color) -> El {
+    let brand = row().key("brand-home")
+        .pin(Some(28.0), Some(24.0), None, None)
+        .items_center()
+        .gap(8.0)
+        .child(icon(&icons::FILM, 17.0).color(accent))
+        .child(text("rune mpv.").font(BRAND_STYLE).color(Color::WHITE));
+
+    let hero = col().key("landing-hero")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .gap(12.0)
+        .px(28.0)
+        .child(
+            el().size(84.0, 84.0)
+                .radius(28.0)
+                .fill(white(0.06))
+                .border(1.0, white(0.12))
+                .center()
+                .shadow(18.0, 44.0, black(0.45))
+                .child(icon(&icons::UPLOAD, 34.0).color(Color::WHITE)),
+        )
+        .child(text("Drop a video to play").font(HERO_TITLE).color(Color::WHITE))
+        .child(
+            text("mpv decodes the media · Rune draws the interface")
+                .font(BODY_M)
+                .color(white(0.58)),
+        )
+        .child(
+            row().pt(8.0).child(
+                primary_pill("open-hero", &icons::FOLDER_OPEN, "Open file", "Open a media file")
+                    .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
+            ),
+        );
+
+    let hints = row().key("landing-hints")
+        .pin(Some(0.0), None, Some(0.0), Some(24.0))
+        .justify_center()
+        .items_center()
+        .gap(16.0)
+        .child(hint_pair("Space", "Play / pause"))
+        .child(hint_pair("← →", "Seek 10s"))
+        .child(hint_pair("F", "Fullscreen"))
+        .child(hint_pair("O", "Open"));
+
+    backdrop("landing-bg", accent, false)
+        .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx))
+        .child(brand)
+        .child(hero)
+        .child(hints)
+}
+
+/// Cinematic "Starting playback" cover screen shown while a video file is still opening.
+fn splash(s: &State) -> El {
+    let title = ellipsize(&pretty_title(&s.title), 36);
+    let ext = file_ext_of(&s.title);
+    let meta = if ext.is_empty() {
+        "Local media".to_string()
+    } else {
+        format!("{ext} · Local media")
+    };
+    let bars = row().key("splash-bars")
+        .items_center()
+        .gap(5.0)
+        .pt(8.0)
+        .pb(2.0)
+        .child(el().size(26.0, 2.5).radius(2.0).fill(white(0.35)))
+        .child(el().size(28.0, 2.5).radius(2.0).fill(white(0.60)))
+        .child(el().size(30.0, 2.5).radius(2.0).fill(white(0.88)));
+
+    let info = col().key("splash-info")
+        .pin(Some(42.0), None, None, Some(40.0))
+        .gap(4.0)
+        .child(text(title).font(SPLASH_TITLE).color(Color::WHITE))
+        .child(text(meta).font(BODY_M).color(white(0.72)))
+        .child(bars)
+        .child(text("Starting playback").font(ROW_LABEL).color(white(0.86)));
+
+    let back = glass_circle("splash-back", &icons::ARROW_LEFT, 19.0, "Open a media file")
+        .pin(Some(26.0), Some(22.0), None, None)
+        .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx));
+
+    backdrop("splash-bg", Color::srgb(0x7f8cff), true)
+        .child(back)
+        .child(info)
+}
+
+fn audio_stage(_s: &State, accent: Color) -> El {
+    let art = el()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("audio-art")
+                .size(210.0, 210.0)
+                .radius(34.0)
+                .fill(Color::srgb(0x17130f))
+                .radial_gradient(
+                    [0.30, 0.25],
+                    180.0,
+                    [
+                        (0.0, Color::srgb(0xd99455).alpha(0.85)),
+                        (0.45, Color::srgb(0x6b3d2a).alpha(0.75)),
+                        (1.0, Color::srgb(0x0b0a0c).alpha(0.95)),
+                    ],
+                )
+                .center()
+                .shadow(24.0, 60.0, black(0.55))
+                .border(1.0, white(0.10))
+                .child(icon(&icons::MUSIC, 78.0).color(Color::WHITE)),
+        );
+
+    let _ = accent;
+    backdrop("audio-bg", accent, true).child(art)
+}
+
+fn drop_overlay(accent: Color) -> El {
+    el().key("drop-overlay")
+        .pin(Some(14.0), Some(14.0), Some(14.0), Some(14.0))
+        .radius(24.0)
+        .fill(accent.alpha(0.12))
+        .border(2.0, accent.alpha(0.85))
+        .center()
+        .child(
+            col().center()
+                .gap(10.0)
+                .child(icon(&icons::UPLOAD, 34.0).color(Color::WHITE))
+                .child(text("Drop to play").font(DROP_TITLE).color(Color::WHITE)),
+        )
+}
+
+fn toast(msg: &str) -> El {
+    row().key("toast-wrap")
+        .pin(Some(0.0), Some(122.0), Some(0.0), None)
+        .justify_center()
+        .child(
+            row().key("toast")
+                .role("status")
+                .items_center()
+                .gap(8.0)
+                .px(14.0)
+                .py(8.0)
+                .radius(999.0)
+                .fill(black(0.78))
+                .border(1.0, ERROR_RED.alpha(0.35))
+                .child(icon(&icons::X, 14.0).color(ERROR_RED))
+                .child(text(msg.to_string()).font(BODY_S).color(Color::WHITE)),
+        )
+}
+
+// ---------------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------------
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let accent = ember();
+    let fullscreen = cx.is_full_screen();
+    let idle = s.idle && !s.pending_open;
+    let loading = !idle && !s.has_video && s.pending_open;
+    let audio_only = !idle && !s.has_video && !s.pending_open;
+
+    let mut root = el().key("root").w_full().h_full().fill(APP_BG);
+
+    if s.has_video {
+        root = root.child(
+            el().key("video")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::BLACK)
+                .native_surface(&s.surface, fit_of(s.fit_mode))
+                .on_press(|s: &mut State| s.toggle_play()),
+        );
+    } else if idle {
+        root = root.child(landing(accent));
+    } else if loading {
+        root = root.child(splash(s));
+    } else {
+        root = root.child(audio_stage(s, accent).on_press(|s: &mut State| s.toggle_play()));
+    }
+
+    if idle || loading {
+        // Landing and splash screens carry their own chrome.
+    } else {
+        root = root.child(top_bar(s, accent));
+        root = root.child(bottom_bar(s, accent, fullscreen));
+        if let Some(p) = panel(s, accent, fullscreen) {
+            root = root.child(p);
+        }
+    }
+
+    if let Some(msg) = &s.status_msg {
+        root = root.child(toast(msg));
+    }
+    if s.drag_over {
+        root = root.child(drop_overlay(accent));
+    }
+
+    let _ = audio_only;
+    root.on_drop_files(|s: &mut State, files: &[PathBuf], _: &mut Tx| {
+        if let Some(first) = files.first() {
+            s.open_path(first.clone());
+        }
+    })
+    .on_drop_hover_within(|s: &mut State, over: bool, tx: &mut Tx| {
+        if s.drag_over != over {
+            s.drag_over = over;
+            tx.instant();
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless preview scenes (for `--scene playing --snap preview.png` and visual tests)
+// ---------------------------------------------------------------------------------------------
+
+fn demo_tracks() -> (Vec<Track>, Vec<Track>) {
+    (
+        vec![Track { id: 1, label: "Original".into(), selected: true }],
+        vec![Track { id: 2, label: "English".into(), selected: false }],
+    )
+}
+
+fn scene_paused(s: &mut State) {
+    use rune::native_surface::synthetic;
+    s.preview = true;
+    s.idle = false;
+    s.paused = true;
+    s.eof = false;
+    s.buffering = false;
+    s.pending_open = false;
+    s.has_video = true;
+    s.video_track = true;
+    s.tracks_loaded = true;
+    s.video_w = 1920;
+    s.video_h = 1080;
+    s.time = 8.0;
+    s.duration = 10227.0;
+    s.volume = 100.0;
+    s.muted = false;
+    s.speed = 1.0;
+    s.loop_file = false;
+    s.fit_mode = 0;
+    s.quality = 1;
+    s.auto_sync = false;
+    s.sub_scale = 1.0;
+    s.panel = Panel::None;
+    s.title = "The Odyssey".into();
+    let (a, subs) = demo_tracks();
+    s.audio_tracks = a;
+    s.sub_tracks = subs;
+    let _ = s.surface.push_bytes(synthetic(640, 360, 0), 1);
+}
+
+fn scene_playing(s: &mut State) {
+    scene_paused(s);
+    s.paused = false;
+    s.time = 83.0;
+    s.duration = 10227.0;
+    s.volume = 72.0;
+}
+
+fn scene_speed(s: &mut State) {
+    scene_paused(s);
+    s.panel = Panel::Speed;
+    s.speed = 1.0;
+}
+
+fn scene_audio(s: &mut State) {
+    scene_paused(s);
+    s.panel = Panel::Audio;
+}
+
+fn scene_settings(s: &mut State) {
+    scene_paused(s);
+    s.panel = Panel::Settings;
+}
+
+fn scene_empty(s: &mut State) {
+    s.preview = true;
+    s.idle = true;
+    s.pending_open = false;
+    s.has_video = false;
+    s.panel = Panel::None;
+}
+
+fn scene_loading(s: &mut State) {
+    s.preview = true;
+    s.idle = false;
+    s.pending_open = true;
+    s.has_video = false;
+    s.video_track = true;
+    s.tracks_loaded = false;
+    s.time = 0.0;
+    s.duration = 0.0;
+    s.title = "The Odyssey.mkv".into();
+}
+
+fn scene_audioonly(s: &mut State) {
+    s.preview = true;
+    s.idle = false;
+    s.pending_open = false;
+    s.has_video = false;
+    s.video_track = false;
+    s.tracks_loaded = true;
+    s.time = 42.0;
+    s.duration = 245.0;
+    s.volume = 88.0;
+    s.speed = 1.0;
+    s.title = "Moonlight Sonata.flac".into();
+    s.audio_tracks = vec![Track { id: 1, label: "Original".into(), selected: true }];
+    s.sub_tracks = Vec::new();
+}
+
+fn main() {
+    let spec = AppSpec {
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        min_size: Some((960.0, 620.0)),
+        scenes: &[
+            ("empty", scene_empty),
+            ("playing", scene_playing),
+            ("paused", scene_paused),
+            ("speed", scene_speed),
+            ("audio", scene_audio),
+            ("settings", scene_settings),
+            ("loading", scene_loading),
+            ("audioonly", scene_audioonly),
+        ],
+        ..AppSpec::new("Rune MPV", (1280.0, 760.0), state, view)
+    };
+    App::new(spec).run();
+}
