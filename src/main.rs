@@ -72,7 +72,6 @@ const ERROR_RED: Color = Color {
 };
 
 const DISPLAY: TextStyle = TextStyle::new(29.0, 750.0);
-const BRAND_STYLE: TextStyle = TextStyle::new(19.0, 800.0);
 const SPLASH_TITLE: TextStyle = TextStyle::new(38.0, 780.0);
 const HERO_TITLE: TextStyle = TextStyle::new(33.0, 760.0);
 const DROP_TITLE: TextStyle = TextStyle::new(25.0, 720.0);
@@ -2707,7 +2706,7 @@ fn hint_pair(key: &'static str, label: &'static str) -> El {
 // Top & bottom chrome
 // ---------------------------------------------------------------------------------------------
 
-fn top_bar(s: &State, accent: Color) -> El {
+fn top_bar(s: &State) -> El {
     let idle = s.idle && !s.pending_open;
     let title = if idle {
         "Rune MPV".to_string()
@@ -2760,14 +2759,6 @@ fn top_bar(s: &State, accent: Color) -> El {
                 .gap(1.0)
                 .child(text(state_label).font(META).color(white(0.62)))
                 .child(text(title).font(DISPLAY).color(Color::WHITE)),
-        )
-        .child(el().size(1.0, 32.0).fill(white(0.16)))
-        .child(
-            row()
-                .key("brand")
-                .items_center()
-                .child(icon(&icons::FILM, 17.0).color(accent))
-                .child(text(" rune mpv.").font(BRAND_STYLE).color(Color::WHITE)),
         )
 }
 
@@ -3760,20 +3751,6 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(playback)
         .child(window)
         .child(open)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .px(8.0)
-                .pt(4.0)
-                .child(
-                    text("mpv engine · local file")
-                        .font(TINY)
-                        .color(white(0.35)),
-                )
-                .child(text("Rune UI").font(TINY).color(white(0.35))),
-        )
 }
 
 fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
@@ -3851,14 +3828,6 @@ fn backdrop(key: &str, accent: Color, warm: bool) -> El {
 }
 
 fn landing(accent: Color) -> El {
-    let brand = row()
-        .key("brand-home")
-        .pin(Some(28.0), Some(24.0), None, None)
-        .items_center()
-        .gap(8.0)
-        .child(icon(&icons::FILM, 17.0).color(accent))
-        .child(text("rune mpv.").font(BRAND_STYLE).color(Color::WHITE));
-
     let hero = col()
         .key("landing-hero")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -3909,7 +3878,6 @@ fn landing(accent: Color) -> El {
 
     backdrop("landing-bg", accent, false)
         .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx))
-        .child(brand)
         .child(hero)
         .child(hints)
 }
@@ -4048,7 +4016,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if idle || loading {
         // Landing and splash screens carry their own chrome.
     } else {
-        root = root.child(top_bar(s, accent));
+        root = root.child(top_bar(s));
         root = root.child(bottom_bar(s, accent, fullscreen));
         if let Some(p) = panel(s, accent, fullscreen) {
             root = root.child(p);
