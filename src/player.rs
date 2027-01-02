@@ -24,6 +24,12 @@ pub(crate) const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 pub(crate) const SUB_SCALES: [f64; 4] = [0.9, 1.0, 1.15, 1.3];
 pub(crate) const RESUME_MIN: f64 = 5.0;
 pub(crate) const RESUME_END_MARGIN: f64 = 8.0;
+/// Clock / scrub-bar refresh cadence while playing. The rendered time is whole seconds, so a
+/// 4 Hz tick keeps the bar moving without rebuilding the UI on every video frame.
+const FAST_REFRESH: Duration = Duration::from_millis(250);
+/// Metadata, track and chapter refresh cadence during uninterrupted playback. Load/open still
+/// refreshes every tick until the file is ready.
+const FULL_REFRESH: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------------------------
 // mpv event watcher (reports playback errors to the UI)
@@ -159,12 +165,24 @@ pub(crate) fn state() -> State {
     let mpv = Mpv::with_initializer(|init| {
         // Each option is best-effort: a missing option must never prevent the player starting.
         let _ = init.set_option("terminal", "no");
+        // rsmpv owns its UI, input handling and settings; ignore user mpv configs/scripts that
+        // would add unknown overlays or startup work.
+        let _ = init.set_option("config", "no");
         // Hand video output to the render API (our worker) instead of letting mpv open its own window.
         let _ = init.set_option("vo", "libmpv");
         let _ = init.set_option("input-default-bindings", "no");
+        let _ = init.set_option("input-builtin-bindings", "no");
         let _ = init.set_option("input-vo-keyboard", "no");
         let _ = init.set_option("osc", false);
         let _ = init.set_option("osd-level", 0i64);
+        // Skip built-in mpv scripts that only serve the CLI/OSD; keep ytdl_hook for stream URLs.
+        let _ = init.set_option("load-stats-overlay", "no");
+        let _ = init.set_option("load-osd-console", "no");
+        let _ = init.set_option("load-select", "no");
+        let _ = init.set_option("load-commands", "no");
+        let _ = init.set_option("load-context-menu", "no");
+        let _ = init.set_option("load-positioning", "no");
+        let _ = init.set_option("load-auto-profiles", "no");
         let _ = init.set_option("hwdec", "auto-safe");
         // Do not set `fbo-format`: with the render API, the target format comes from
         // `mpv_opengl_fbo.internal_format` (GL_RGBA8 here). Forcing `fbo-format=rgba8` makes
@@ -1022,7 +1040,7 @@ impl State {
     }
 
     /// Lightweight per-tick refresh while playing: only the properties that change on their own
-    /// during playback (clock, EOF, buffering, errors). Tracks/titles/etc. refresh at 1 Hz in
+    /// during playback (clock, EOF, buffering, errors). Tracks/titles/etc. refresh at 2 s in
     /// `refresh_full`, and UI actions update the local state directly.
     pub(crate) fn refresh_fast(&mut self) -> bool {
         let mut changed = false;
@@ -1242,16 +1260,14 @@ pub(crate) fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
         return false;
     }
     // Pushed video frames wake Rune's native surface and trigger a redraw on their own; `poll`
-    // only refreshes the surrounding UI (clock, scrub bar, mpv metadata) at 10 Hz / 1 Hz. It
+    // only refreshes the surrounding UI (clock, scrub bar, mpv metadata) at 4 Hz / 2 s. It
     // deliberately returns `false` for video-only updates so Rune can present the new surface
     // without rebuilding the whole view tree every frame.
     let playing = !s.idle && !s.paused && !s.eof;
     let now = Instant::now();
-    let due_full = s.pending_open
-        || !playing
-        || now.duration_since(s.last_full_refresh) >= Duration::from_millis(1000);
-    let due_fast =
-        due_full || now.duration_since(s.last_fast_refresh) >= Duration::from_millis(100);
+    let due_full =
+        s.pending_open || !playing || now.duration_since(s.last_full_refresh) >= FULL_REFRESH;
+    let due_fast = due_full || now.duration_since(s.last_fast_refresh) >= FAST_REFRESH;
     let mut changed = false;
     if due_full {
         changed |= s.refresh_full();
@@ -1281,7 +1297,7 @@ pub(crate) fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
         // Keep the clock/scrub bar moving even for audio-only playback (no video frames).
         // Scheduled relative to the last fast refresh so frequent surface-driven polls don't
         // keep pushing the deadline out.
-        let next = s.last_fast_refresh + Duration::from_millis(100);
+        let next = s.last_fast_refresh + FAST_REFRESH;
         tx.wake_after(next.saturating_duration_since(Instant::now()));
     }
     changed

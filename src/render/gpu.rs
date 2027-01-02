@@ -23,6 +23,12 @@ use std::time::{Duration, Instant};
 /// is still being sampled.
 const DMABUF_SLOTS: usize = 3;
 
+/// Wait for the requested render size to stop changing before recreating the dmabuf targets.
+/// During interactive window resizes (and the initial map/resize sequence) this keeps presenting
+/// into the current targets while the compositor settles, instead of rebuilding textures and
+/// dmabufs for every intermediate size and starving the frame queue.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
 struct DmabufSlot {
     target: GlTarget,
     buffer: Arc<DmabufBuffer>,
@@ -164,6 +170,8 @@ pub(super) fn render_loop_gpu(
     let mut slots: Vec<DmabufSlot> = Vec::new();
     let mut readback_target: Option<GlTarget> = None;
     let mut size = (0u32, 0u32);
+    let mut resize_pending: Option<((u32, u32), Instant)> = None;
+    let mut force_render = false;
     let mut frame_id: u64 = 0;
     let mut push_seq: u64 = 0;
     let mut format_retry: u32 = 0;
@@ -228,32 +236,59 @@ pub(super) fn render_loop_gpu(
             stat_draws = draws;
         }
 
-        let flags = rc.update();
-        if flags & (libmpv2_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0 {
-            continue;
-        }
-
+        // Resolve the render target even when mpv has no new frame (paused playback, or right
+        // after a window resize), so paused video still follows the window after the settle delay.
         let (dw, dh) = source_dims(&client, targets);
-        if dw == 0 || dh == 0 {
+        if dw > 0 && dh > 0 {
+            let (win_w, win_h, fit) = targets.display();
+            let (win_w, win_h) = if win_w == 0 || win_h == 0 {
+                (1280, 720)
+            } else {
+                (win_w, win_h)
+            };
+            let desired = render_size(dw, dh, budget.load(Ordering::Relaxed), win_w, win_h, fit);
+            let changed = desired != size;
+            let apply_now = changed
+                && (size == (0, 0) || {
+                    match resize_pending {
+                        Some((pending, since)) if pending == desired => {
+                            since.elapsed() >= RESIZE_SETTLE
+                        }
+                        _ => {
+                            resize_pending = Some((desired, Instant::now()));
+                            false
+                        }
+                    }
+                });
+            if !changed {
+                resize_pending = None;
+            }
+            if apply_now {
+                for s in slots.drain(..) {
+                    gl.delete_target(&s.target);
+                }
+                if let Some(t) = readback_target.take() {
+                    gl.delete_target(&t);
+                }
+                dmabuf_active = false;
+                size = desired;
+                resize_pending = None;
+                // Re-render the existing frame into the new targets even when mpv has no new
+                // frame to decode (paused playback).
+                force_render = true;
+            }
+        }
+
+        let flags = rc.update();
+        if flags & (libmpv2_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) == 0
+            && !force_render
+        {
             continue;
         }
-        let (win_w, win_h, fit) = targets.display();
-        let (win_w, win_h) = if win_w == 0 || win_h == 0 {
-            (1280, 720)
-        } else {
-            (win_w, win_h)
-        };
-        let (w, h) = render_size(dw, dh, budget.load(Ordering::Relaxed), win_w, win_h, fit);
-
-        if (w, h) != size {
-            for s in slots.drain(..) {
-                gl.delete_target(&s.target);
-            }
-            if let Some(t) = readback_target.take() {
-                gl.delete_target(&t);
-            }
-            dmabuf_active = false;
-            size = (w, h);
+        force_render = false;
+        let (w, h) = size;
+        if w == 0 || h == 0 {
+            continue;
         }
 
         // A failed dmabuf import reported by Rune switches this stream to GPU readback.

@@ -97,46 +97,73 @@ pub(crate) fn spawn_thumb_worker(
     }
 }
 
+/// The second libmpv instance used for hover previews. It is created only when the first
+/// preview is actually requested, so ordinary playback does not pay for another mpv instance's
+/// decoders, script threads and software renderer.
+struct ThumbEngine {
+    mpv: Mpv,
+    rc: RenderContext,
+    scratch: AlignedBuf,
+}
+
+impl ThumbEngine {
+    fn new(wake: &Arc<Wake>) -> Result<Self, String> {
+        let mpv = Mpv::with_initializer(|init| {
+            let _ = init.set_option("terminal", "no");
+            let _ = init.set_option("config", "no");
+            let _ = init.set_option("vo", "libmpv");
+            let _ = init.set_option("ao", "null");
+            let _ = init.set_option("aid", "no");
+            let _ = init.set_option("sid", "no");
+            let _ = init.set_option("sub-auto", "no");
+            let _ = init.set_option("mute", "yes");
+            let _ = init.set_option("volume", "0");
+            let _ = init.set_option("input-default-bindings", "no");
+            let _ = init.set_option("input-builtin-bindings", "no");
+            let _ = init.set_option("input-vo-keyboard", "no");
+            let _ = init.set_option("osc", false);
+            let _ = init.set_option("osd-level", 0i64);
+            let _ = init.set_option("keep-open", "yes");
+            let _ = init.set_option("load-stats-overlay", "no");
+            let _ = init.set_option("load-osd-console", "no");
+            let _ = init.set_option("load-select", "no");
+            let _ = init.set_option("load-commands", "no");
+            let _ = init.set_option("load-context-menu", "no");
+            let _ = init.set_option("load-positioning", "no");
+            let _ = init.set_option("load-auto-profiles", "no");
+            // Thumbnails are small and short-lived; software decoding avoids opening a second
+            // VAAPI device and keeps the worker cheap alongside the main hardware-decoded stream.
+            let _ = init.set_option("hwdec", "no");
+            Ok(())
+        })
+        .map_err(|e| format!("thumbnail mpv: {e}"))?;
+
+        let client = mpv
+            .create_client(Some("rune-mpv-thumb-render"))
+            .map_err(|e| format!("thumbnail render client: {e}"))?;
+        let rc = RenderContext::new_software(&client, wake)
+            .map_err(|e| format!("thumbnail software render context: {e}"))?;
+        let padded = row_stride(THUMB_W) * THUMB_H as usize;
+        Ok(Self {
+            mpv,
+            rc,
+            scratch: AlignedBuf::new(padded),
+        })
+    }
+}
+
 fn thumb_loop(
     surface: NativeSurface,
     shared: Arc<ThumbShared>,
     frames: Arc<AtomicU64>,
 ) -> Result<(), String> {
-    let mpv = Mpv::with_initializer(|init| {
-        let _ = init.set_option("terminal", "no");
-        let _ = init.set_option("vo", "libmpv");
-        let _ = init.set_option("ao", "null");
-        let _ = init.set_option("aid", "no");
-        let _ = init.set_option("sid", "no");
-        let _ = init.set_option("sub-auto", "no");
-        let _ = init.set_option("mute", "yes");
-        let _ = init.set_option("volume", "0");
-        let _ = init.set_option("input-default-bindings", "no");
-        let _ = init.set_option("input-vo-keyboard", "no");
-        let _ = init.set_option("osc", false);
-        let _ = init.set_option("osd-level", 0i64);
-        let _ = init.set_option("keep-open", "yes");
-        // Thumbnails are small and short-lived; software decoding avoids opening a second VAAPI
-        // device and keeps the worker cheap alongside the main hardware-decoded stream.
-        let _ = init.set_option("hwdec", "no");
-        Ok(())
-    })
-    .map_err(|e| format!("thumbnail mpv: {e}"))?;
-
-    let client = mpv
-        .create_client(Some("rune-mpv-thumb-render"))
-        .map_err(|e| format!("thumbnail render client: {e}"))?;
-    let wake = Wake::new();
-    let rc = RenderContext::new_software(&client, &wake)
-        .map_err(|e| format!("thumbnail software render context: {e}"))?;
-
     let (w, h) = (THUMB_W, THUMB_H);
     let stride = row_stride(w);
     let row_bytes = w as usize * 4;
     let total = row_bytes * h as usize;
-    let padded = stride * h as usize;
     let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
-    let scratch = AlignedBuf::new(padded);
+    let wake = Wake::new();
+    let mut engine: Option<ThumbEngine> = None;
     let mut current_target = String::new();
     let mut frame_id: u64 = 0;
     let mut last_generation: u64 = 0;
@@ -181,6 +208,14 @@ fn thumb_loop(
         if debug {
             eprintln!("rsmpv: thumb request target={target} time={time:.2} gen={generation}");
         }
+
+        if engine.is_none() {
+            engine = Some(ThumbEngine::new(&wake)?);
+        }
+        let engine = engine.as_ref().expect("thumbnail engine initialized above");
+        let mpv = &engine.mpv;
+        let rc = &engine.rc;
+        let scratch = &engine.scratch;
 
         if target != current_target {
             current_target = target.clone();
