@@ -165,7 +165,7 @@ pub(crate) fn state() -> State {
     let mpv = Mpv::with_initializer(|init| {
         // Each option is best-effort: a missing option must never prevent the player starting.
         let _ = init.set_option("terminal", "no");
-        // rsmpv owns its UI, input handling and settings; ignore user mpv configs/scripts that
+        // Octoplay owns its UI, input handling and settings; ignore user mpv configs/scripts that
         // would add unknown overlays or startup work.
         let _ = init.set_option("config", "no");
         // Hand video output to the render API (our worker) instead of letting mpv open its own window.
@@ -188,8 +188,8 @@ pub(crate) fn state() -> State {
         // `mpv_opengl_fbo.internal_format` (GL_RGBA8 here). Forcing `fbo-format=rgba8` makes
         // mpv's GPU pipeline crush dark tones and shift shadows toward green.
         let _ = init.set_option("keep-open", "yes");
-        let _ = init.set_option("audio-client-name", "Rune MPV");
-        let _ = init.set_option("title", "Rune MPV");
+        let _ = init.set_option("audio-client-name", "Octoplay");
+        let _ = init.set_option("title", "Octoplay");
         Ok(())
     })
     .unwrap_or_else(|e| panic!("failed to initialize libmpv: {e}"));
@@ -845,7 +845,7 @@ impl State {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = dir.join(format!("rsmpv-{secs}.png"));
+        let path = dir.join(format!("octoplay-{secs}.png"));
         let path_str = path.to_string_lossy().into_owned();
         match self
             .mpv

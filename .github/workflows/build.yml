@@ -34,16 +34,16 @@ jobs:
           cache-on-failure: true
 
       - name: Build release binary
-        run: cargo build --release --locked --bin rsmpv
+        run: cargo build --release --locked --bin octoplay
 
       - name: Package
         run: |
           set -euo pipefail
-          PKG=rsmpv-linux-x64
+          PKG=octoplay-linux-x64
           rm -rf "dist/$PKG"
           mkdir -p "dist/$PKG/packaging"
-          install -m 0755 target/release/rsmpv "dist/$PKG/rsmpv"
-          install -m 0644 packaging/rsmpv.desktop packaging/rsmpv.svg "dist/$PKG/packaging/"
+          install -m 0755 target/release/octoplay "dist/$PKG/octoplay"
+          install -m 0644 packaging/octoplay.desktop packaging/octoplay.svg "dist/$PKG/packaging/"
           install -m 0755 install.sh README.md "dist/$PKG/"
           tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
           (cd dist && sha256sum "$PKG.tar.gz" > "$PKG.tar.gz.sha256")
@@ -52,10 +52,10 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rsmpv-linux-x64
+          name: octoplay-linux-x64
           path: |
-            dist/rsmpv-linux-x64.tar.gz
-            dist/rsmpv-linux-x64.tar.gz.sha256
+            dist/octoplay-linux-x64.tar.gz
+            dist/octoplay-linux-x64.tar.gz.sha256
           if-no-files-found: error
 
       - name: Publish GitHub release (tags)
@@ -64,5 +64,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/rsmpv-linux-x64.tar.gz
-            dist/rsmpv-linux-x64.tar.gz.sha256
+            dist/octoplay-linux-x64.tar.gz
+            dist/octoplay-linux-x64.tar.gz.sha256

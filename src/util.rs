@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn expand_targets_walks_folders_and_keeps_urls() {
-        let base = std::env::temp_dir().join(format!("rsmpv-expand-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("octoplay-expand-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let nested = base.join("Season 1");
         std::fs::create_dir_all(&nested).unwrap();

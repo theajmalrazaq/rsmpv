@@ -123,7 +123,7 @@ pub(crate) fn hint_pair(key: &'static str, label: &'static str) -> El {
 pub(crate) fn top_bar(s: &State, accent: Color) -> El {
     let idle = s.idle && !s.pending_open;
     let title = if idle {
-        "Rune MPV".to_string()
+        "Octoplay".to_string()
     } else {
         ellipsize(&pretty_title(&s.title), 34)
     };

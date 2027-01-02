@@ -303,7 +303,7 @@ pub(crate) fn spawn_render_worker(
         .spawn(move || {
             #[cfg(target_os = "linux")]
             let result = {
-                let res = if std::env::var_os("RSMPV_SOFTWARE_RENDER").is_some() {
+                let res = if std::env::var_os("OCTOPLAY_SOFTWARE_RENDER").is_some() {
                     Err("software renderer requested".to_string())
                 } else {
                     gpu::render_loop_gpu(

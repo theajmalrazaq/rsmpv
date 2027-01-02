@@ -36,13 +36,13 @@ pub(super) fn render_loop_sw(
     // already in place it silently falls back to audio-only playback.
     render_mode.store(MODE_SOFTWARE, Ordering::Release);
     signal_ready(ready, Ok(()));
-    if std::env::var_os("RSMPV_RENDER_DEBUG").is_some() {
-        let reason = if std::env::var_os("RSMPV_SOFTWARE_RENDER").is_some() {
+    if std::env::var_os("OCTOPLAY_RENDER_DEBUG").is_some() {
+        let reason = if std::env::var_os("OCTOPLAY_SOFTWARE_RENDER").is_some() {
             "requested"
         } else {
             "EGL/OpenGL unavailable"
         };
-        eprintln!("rsmpv: software renderer active ({reason})");
+        eprintln!("octoplay: software renderer active ({reason})");
     }
 
     let mut scratch: Option<AlignedBuf> = None;

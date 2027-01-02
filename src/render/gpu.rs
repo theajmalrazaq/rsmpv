@@ -164,8 +164,8 @@ pub(super) fn render_loop_gpu(
     signal_ready(ready, Ok(()));
 
     let mut formats: Option<Vec<(u32, u64)>> = None;
-    let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
-    let mut dmabuf_disabled = std::env::var_os("RSMPV_NO_DMABUF").is_some();
+    let debug = std::env::var_os("OCTOPLAY_RENDER_DEBUG").is_some();
+    let mut dmabuf_disabled = std::env::var_os("OCTOPLAY_NO_DMABUF").is_some();
     let mut dmabuf_active = false;
     let mut slots: Vec<DmabufSlot> = Vec::new();
     let mut readback_target: Option<GlTarget> = None;
@@ -175,12 +175,12 @@ pub(super) fn render_loop_gpu(
     let mut frame_id: u64 = 0;
     let mut push_seq: u64 = 0;
     let mut format_retry: u32 = 0;
-    let mut fence_available = gl.has_fence() && std::env::var_os("RSMPV_NO_FENCE").is_none();
+    let mut fence_available = gl.has_fence() && std::env::var_os("OCTOPLAY_NO_FENCE").is_none();
     let mut fence_warned = false;
     let mut fence_in_flight: Option<OwnedFd> = None;
     let mut readback_logged = false;
     let slot_releases = SlotReleases::new();
-    let stats = std::env::var_os("RSMPV_RENDER_STATS").is_some();
+    let stats = std::env::var_os("OCTOPLAY_RENDER_STATS").is_some();
     let mut stat_t = Instant::now();
     let mut stat_pushes: u64 = 0;
     let mut stat_wait = Duration::ZERO;
@@ -188,7 +188,7 @@ pub(super) fn render_loop_gpu(
     let mut stat_finish: u64 = 0;
     let mut stat_draws = surface.counts().0;
     if debug && !fence_available {
-        eprintln!("rsmpv: EGL native fence export unavailable; using glFinish");
+        eprintln!("octoplay: EGL native fence export unavailable; using glFinish");
     }
 
     while !stop.load(Ordering::Acquire) {
@@ -206,7 +206,7 @@ pub(super) fn render_loop_gpu(
                 fence_available = false;
                 if debug && !fence_warned {
                     fence_warned = true;
-                    eprintln!("rsmpv: render fence wait failed ({e}); falling back to glFinish");
+                    eprintln!("octoplay: render fence wait failed ({e}); falling back to glFinish");
                 }
             }
         }
@@ -219,7 +219,7 @@ pub(super) fn render_loop_gpu(
                 .get_property::<i64>("decoder-frame-drop-count")
                 .unwrap_or(-1);
             eprintln!(
-                "rsmpv: stats push={:.1}/s draw={:.1}/s wait={:.1}ms/s fence_ok={} finish={} drop={} dec_drop={}",
+                "octoplay: stats push={:.1}/s draw={:.1}/s wait={:.1}ms/s fence_ok={} finish={} drop={} dec_drop={}",
                 stat_pushes as f64 / dt,
                 draws.saturating_sub(stat_draws) as f64 / dt,
                 stat_wait.as_secs_f64() * 1000.0 / dt,
@@ -295,7 +295,7 @@ pub(super) fn render_loop_gpu(
         if dmabuf_active && surface.last_error().is_some() {
             if debug {
                 eprintln!(
-                    "rsmpv: dmabuf surface error {:?}; switching to GPU readback",
+                    "octoplay: dmabuf surface error {:?}; switching to GPU readback",
                     surface.last_error()
                 );
             }
@@ -331,12 +331,12 @@ pub(super) fn render_loop_gpu(
                             let hwdec = client
                                 .get_property::<String>("hwdec-current")
                                 .unwrap_or_else(|_| "unknown".into());
-                            eprintln!("rsmpv: GPU dmabuf active ({}x{}, hwdec={hwdec})", w, h);
+                            eprintln!("octoplay: GPU dmabuf active ({}x{}, hwdec={hwdec})", w, h);
                         }
                     }
                     Err(e) => {
                         if debug {
-                            eprintln!("rsmpv: dmabuf unavailable ({e}); using GPU readback");
+                            eprintln!("octoplay: dmabuf unavailable ({e}); using GPU readback");
                         }
                         dmabuf_disabled = true;
                         render_mode.store(MODE_GPU_READBACK, Ordering::Release);
@@ -394,7 +394,7 @@ pub(super) fn render_loop_gpu(
                         if debug && !fence_warned {
                             fence_warned = true;
                             eprintln!(
-                                "rsmpv: native fence export failed ({e}); falling back to glFinish"
+                                "octoplay: native fence export failed ({e}); falling back to glFinish"
                             );
                         }
                         gl.finish();
@@ -435,7 +435,7 @@ pub(super) fn render_loop_gpu(
                 Err(e) => {
                     if debug {
                         eprintln!(
-                            "rsmpv: push_gpu_frame failed ({e:?}); switching to GPU readback"
+                            "octoplay: push_gpu_frame failed ({e:?}); switching to GPU readback"
                         );
                     }
                     dmabuf_disabled = true;
@@ -449,7 +449,7 @@ pub(super) fn render_loop_gpu(
         } else {
             if debug && !readback_logged {
                 readback_logged = true;
-                eprintln!("rsmpv: GPU readback active");
+                eprintln!("octoplay: GPU readback active");
             }
             if readback_target.is_none() {
                 match gl.create_target(w, h) {

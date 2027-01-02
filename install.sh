@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Installs rsmpv for the current user (binary, icon and desktop entry).
+# Installs octoplay for the current user (binary, icon and desktop entry).
 #
 # Usage:
-#   ./install.sh                 # installs the rsmpv binary next to this script
-#   ./install.sh /path/to/rsmpv  # installs a specific binary
+#   ./install.sh                 # installs the octoplay binary next to this script
+#   ./install.sh /path/to/octoplay  # installs a specific binary
 #
 # Environment:
 #   PREFIX   install prefix (default: ~/.local)
 #   REPO     GitHub repo used to fetch desktop assets when missing locally
-#            (default: theajmalrazaq/rsmpv)
+#            (default: theajmalrazaq/octoplay)
 set -euo pipefail
 
-REPO="${REPO:-theajmalrazaq/rsmpv}"
+REPO="${REPO:-theajmalrazaq/octoplay}"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 APP_DIR="$PREFIX/share/applications"
@@ -21,12 +21,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_SRC="${1:-}"
 
 if [ -z "$BIN_SRC" ]; then
-    if [ -x "$SCRIPT_DIR/rsmpv" ]; then
-        BIN_SRC="$SCRIPT_DIR/rsmpv"
-    elif [ -x "$SCRIPT_DIR/target/release/rsmpv" ]; then
-        BIN_SRC="$SCRIPT_DIR/target/release/rsmpv"
+    if [ -x "$SCRIPT_DIR/octoplay" ]; then
+        BIN_SRC="$SCRIPT_DIR/octoplay"
+    elif [ -x "$SCRIPT_DIR/target/release/octoplay" ]; then
+        BIN_SRC="$SCRIPT_DIR/target/release/octoplay"
     else
-        echo "error: rsmpv binary not found next to this script." >&2
+        echo "error: octoplay binary not found next to this script." >&2
         echo "       run from an extracted release package or pass the binary path." >&2
         exit 1
     fi
@@ -37,18 +37,18 @@ if [ ! -f "$BIN_SRC" ]; then
     exit 1
 fi
 
-echo "Installing rsmpv ($BIN_SRC) to $BIN_DIR ..."
+echo "Installing octoplay ($BIN_SRC) to $BIN_DIR ..."
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
-install -m 0755 "$BIN_SRC" "$BIN_DIR/rsmpv"
+install -m 0755 "$BIN_SRC" "$BIN_DIR/octoplay"
 
 # Desktop entry + icon: use bundled copies when present, otherwise fetch from GitHub.
 DESKTOP_SRC=""
 ICON_SRC=""
-if [ -f "$SCRIPT_DIR/packaging/rsmpv.desktop" ]; then
-    DESKTOP_SRC="$SCRIPT_DIR/packaging/rsmpv.desktop"
+if [ -f "$SCRIPT_DIR/packaging/octoplay.desktop" ]; then
+    DESKTOP_SRC="$SCRIPT_DIR/packaging/octoplay.desktop"
 fi
-if [ -f "$SCRIPT_DIR/packaging/rsmpv.svg" ]; then
-    ICON_SRC="$SCRIPT_DIR/packaging/rsmpv.svg"
+if [ -f "$SCRIPT_DIR/packaging/octoplay.svg" ]; then
+    ICON_SRC="$SCRIPT_DIR/packaging/octoplay.svg"
 fi
 
 fetch() {
@@ -64,19 +64,19 @@ fetch() {
 }
 
 if [ -n "$DESKTOP_SRC" ]; then
-    sed "s|^Exec=rsmpv|Exec=$BIN_DIR/rsmpv|" "$DESKTOP_SRC" > "$APP_DIR/rsmpv.desktop"
+    sed "s|^Exec=octoplay|Exec=$BIN_DIR/octoplay|" "$DESKTOP_SRC" > "$APP_DIR/octoplay.desktop"
 else
-    if fetch "packaging/rsmpv.desktop" "$APP_DIR/rsmpv.desktop"; then
-        sed -i "s|^Exec=rsmpv|Exec=$BIN_DIR/rsmpv|" "$APP_DIR/rsmpv.desktop"
+    if fetch "packaging/octoplay.desktop" "$APP_DIR/octoplay.desktop"; then
+        sed -i "s|^Exec=octoplay|Exec=$BIN_DIR/octoplay|" "$APP_DIR/octoplay.desktop"
     else
         echo "warning: could not install desktop entry (no network)" >&2
     fi
 fi
 
 if [ -n "$ICON_SRC" ]; then
-    install -m 0644 "$ICON_SRC" "$ICON_DIR/rsmpv.svg"
+    install -m 0644 "$ICON_SRC" "$ICON_DIR/octoplay.svg"
 else
-    fetch "packaging/rsmpv.svg" "$ICON_DIR/rsmpv.svg" 2>/dev/null || \
+    fetch "packaging/octoplay.svg" "$ICON_DIR/octoplay.svg" 2>/dev/null || \
         echo "warning: could not install icon (no network)" >&2
 fi
 
@@ -85,9 +85,9 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" >/dev/null 2>&1 || true
 
 echo "Installed:"
-echo "  binary:         $BIN_DIR/rsmpv"
-echo "  desktop entry:  $APP_DIR/rsmpv.desktop"
-echo "  icon:           $ICON_DIR/rsmpv.svg"
+echo "  binary:         $BIN_DIR/octoplay"
+echo "  desktop entry:  $APP_DIR/octoplay.desktop"
+echo "  icon:           $ICON_DIR/octoplay.svg"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *)

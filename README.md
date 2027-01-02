@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="packaging/rsmpv.svg" width="120" height="120" alt="rsmpv icon">
+  <img src="packaging/octoplay.svg" width="120" height="120" alt="Octoplay icon">
 </p>
 
-<h1 align="center">rsmpv</h1>
+<h1 align="center">Octoplay</h1>
 
 <p align="center">
   A native desktop video player built in Rust on <strong>mpv</strong> (<code>libmpv</code>) and the <strong>Rune</strong> UI.
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.png" alt="rsmpv playing a video with overlay playback controls" width="900">
+  <img src="docs/demo.png" alt="Octoplay playing a video with overlay playback controls" width="900">
 </p>
 
 **mpv** (`libmpv`) does the heavy lifting — demuxing,
@@ -44,7 +44,7 @@ API. The active path is shown in the Settings panel.
   and let playback auto-advance when a file ends. Toggle **Shuffle** (`X`) and **Repeat playlist**
   (`R`); `L` still loops the current file.
 - **Resume playback & recent files**: playback positions and the recent list are saved to
-  `$XDG_STATE_HOME/rsmpv/state.tsv` (default `~/.local/state/rsmpv/state.tsv`). Reopening a file with
+  `$XDG_STATE_HOME/octoplay/state.tsv` (default `~/.local/state/octoplay/state.tsv`). Reopening a file with
   a saved position pauses on a cover with **Resume from mm:ss** and **Start over** buttons, and the
   landing screen lists recent files with their saved timestamp.
 - **Video chapters**: chapter segments on the seek bar, current chapter label, a scrollable chapter
@@ -76,14 +76,14 @@ API. The active path is shown in the Settings panel.
 The Linux x64 release is built on GitHub Actions. After a workflow run has finished:
 
 ```bash
-gh run download --repo theajmalrazaq/rsmpv --name rsmpv-linux-x64 --dir /tmp/rsmpv-dl
-tar -xzf /tmp/rsmpv-dl/rsmpv-linux-x64.tar.gz -C /tmp/rsmpv-dl
-/tmp/rsmpv-dl/rsmpv-linux-x64/install.sh
+gh run download --repo theajmalrazaq/octoplay --name octoplay-linux-x64 --dir /tmp/octoplay-dl
+tar -xzf /tmp/octoplay-dl/octoplay-linux-x64.tar.gz -C /tmp/octoplay-dl
+/tmp/octoplay-dl/octoplay-linux-x64/install.sh
 ```
 
-`install.sh` installs `rsmpv` to `~/.local/bin`, the icon to
-`~/.local/share/icons/hicolor/scalable/apps/rsmpv.svg` and a desktop entry (with video/audio MIME
-associations) to `~/.local/share/applications/rsmpv.desktop`.
+`install.sh` installs `octoplay` to `~/.local/bin`, the icon to
+`~/.local/share/icons/hicolor/scalable/apps/octoplay.svg` and a desktop entry (with video/audio MIME
+associations) to `~/.local/share/applications/octoplay.desktop`.
 
 Runtime requirements: `libmpv` (e.g. `libmpv2` / `libmpv.so.2`), a Vulkan-capable GPU driver, and a
 Wayland (or X11) session. For the zero-copy GPU path, Mesa EGL with `EGL_MESA_image_dma_buf_export`
@@ -98,7 +98,7 @@ still works without them via `glFinish`, GPU readback or the software fallback.
 sudo apt-get install -y libmpv-dev pkg-config
 
 cargo build --release
-./target/release/rsmpv /path/to/video.mp4
+./target/release/octoplay /path/to/video.mp4
 ```
 
 Or run `./install.sh` from the repository root after building.
@@ -115,7 +115,7 @@ cargo run --features dev-tools -- --scene playing --snap out.png
 
 ## Performance
 
-rsmpv is not faster than mpv: mpv/libmpv does the playback underneath, and rsmpv adds a Rune
+Octoplay is not faster than mpv: mpv/libmpv does the playback underneath, and Octoplay adds a Rune
 interface on top. On the same files, with hardware decoding enabled for every player, the current
 build uses roughly 3 percentage points more CPU and about 32 MiB more peak memory than plain mpv;
 VLC is leaner still on both clips. These are the measured numbers, not a claim that a Rust frontend
@@ -149,12 +149,12 @@ used, both 30.03 s, 23.976 fps H.264 + AAC:
 
 | Clip | Player | CPU (% of one core, mean) | Peak RSS (MiB) | Dropped / lost frames (mean) |
 | --- | --- | ---: | ---: | ---: |
-| 1080p | rsmpv before (`3d709f7`) | 10.0% | 247.8 | 5.3 (5–6) |
-| 1080p | **rsmpv current** | **8.7%** | **236.2** | **2.0 (2–2)** |
+| 1080p | Octoplay before (`3d709f7`) | 10.0% | 247.8 | 5.3 (5–6) |
+| 1080p | **Octoplay current** | **8.7%** | **236.2** | **2.0 (2–2)** |
 | 1080p | mpv 0.42.0 | 6.0% | 203.6 | 0.0 (0–0) |
 | 1080p | VLC 3.0.24 (Flathub) | 4.3% | 139.5 | 0.0 (0–0) |
-| 4K upscale | rsmpv before (`3d709f7`) | 12.0% | 287.5 | 10.3 (6–15) |
-| 4K upscale | **rsmpv current** | **9.7%** | **277.0** | **4.7 (4–5)** |
+| 4K upscale | Octoplay before (`3d709f7`) | 12.0% | 287.5 | 10.3 (6–15) |
+| 4K upscale | **Octoplay current** | **9.7%** | **277.0** | **4.7 (4–5)** |
 | 4K upscale | mpv 0.42.0 | 7.0% | 245.1 | 0.0 (0–0) |
 | 4K upscale | VLC 3.0.24 (Flathub) | 5.0% | 197.9 | 0.0 (0–0) |
 
@@ -163,12 +163,13 @@ below 100% because VAAPI decoding runs on the GPU and the CPU mainly handles UI,
 audio. Peak RSS is the process high-water mark from GNU `time -v` (1.9) or `/proc` with the same
 definition:
 
-- **rsmpv** used release builds (`cargo build --release --locked`) of `3d709f7` and the current
+- **Octoplay** used release builds (`cargo build --release --locked`) of `3d709f7` and the current
   working tree, run with a fresh `XDG_STATE_HOME` and stopped with `timeout -s TERM 30s`. Hardware
-  decode was confirmed with `RSMPV_RENDER_DEBUG=1` (`GPU dmabuf active (1200x674, hwdec=vaapi)`).
-  Dropped frames are libmpv's `frame-drop-count` from the final `RSMPV_RENDER_STATS=1` log line;
+  decode was confirmed with `OCTOPLAY_RENDER_DEBUG=1` (`GPU dmabuf active (1200x674, hwdec=vaapi)`).
+  Dropped frames are libmpv's `frame-drop-count` from the final `OCTOPLAY_RENDER_STATS=1` log line;
   `decoder-frame-drop-count` was 0 in every run. The drop counter was constant across all 2 s stats
   ticks in every run — all drops occurred during initial window map/resize before the first tick.
+  The `3d709f7` baseline predates the rename and used the equivalent `RSMPV_*` switches.
 - **mpv** was `mpv --no-config --hwdec=auto --vo=gpu-next --gpu-context=wayland
   --keepaspect-window=no --force-window=yes --idle=yes --input-ipc-server=... clip`, measured with
   GNU `time -v`. `--keepaspect-window=no` keeps its window at 960×620 with letterboxing instead of
@@ -187,9 +188,9 @@ definition:
 ## Usage
 
 ```bash
-rsmpv                         # open the window, then drop files or press O
-rsmpv video.mp4               # start playing a file
-rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
+octoplay                         # open the window, then drop files or press O
+octoplay video.mp4               # start playing a file
+octoplay a.mp4 b.mkv ~/Videos    # build a queue from files and folders
 ```
 
 ### Keyboard shortcuts
@@ -260,12 +261,12 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
   UI (clock/scrub bar at 4 Hz, full mpv metadata/tracks at 2 s), so the view tree is not rebuilt
   for every video frame. UI glass panels use translucent fills and subtle shadows rather than
   backdrop blur, keeping the dark warm-amber look cheap to composite over video.
-- Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path and
-  fallback reasons, `RSMPV_RENDER_STATS=1` prints push/draw/backpressure/fence counters plus mpv
+- Diagnostic environment switches: `OCTOPLAY_RENDER_DEBUG=1` logs the selected render path and
+  fallback reasons, `OCTOPLAY_RENDER_STATS=1` prints push/draw/backpressure/fence counters plus mpv
   `drop` (`frame-drop-count`) and `dec_drop` (`decoder-frame-drop-count`) every two seconds
-  (`fence_ok` exported fences, `finish` `glFinish` fallbacks), `RSMPV_NO_DMABUF=1` forces
-  GPU readback, `RSMPV_NO_FENCE=1` forces the legacy `glFinish` sync path, and
-  `RSMPV_SOFTWARE_RENDER=1` forces the software renderer.
+  (`fence_ok` exported fences, `finish` `glFinish` fallbacks), `OCTOPLAY_NO_DMABUF=1` forces
+  GPU readback, `OCTOPLAY_NO_FENCE=1` forces the legacy `glFinish` sync path, and
+  `OCTOPLAY_SOFTWARE_RENDER=1` forces the software renderer.
 - Native Wayland subsurface / mpv Vulkan output: Rune's pinned revision exposes `NativeView` for
   app-owned native views, but on Linux Wayland it hosts a `wl_subsurface` above Rune's canvas only
   (`NativeView::under_supported()` is `false`) and hides it whenever Rune UI overlaps it, which
@@ -277,12 +278,12 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
 
 ## Licence
 
-rsmpv itself is released under the [MIT License](LICENSE). The dependencies keep their own terms:
+Octoplay itself is released under the [MIT License](LICENSE). The dependencies keep their own terms:
 
 - **Rune** (UI framework) is MIT-licensed.
 - **Lucide** icons are ISC-licensed (glyph paths are embedded in `src/icons.rs`).
 - **libmpv / mpv** is dynamically linked at runtime. The `libmpv2` / `libmpv2-sys` crates are
   LGPL-2.1, while a system mpv package is typically built with GPL features and is
   `GPL-2.0-or-later AND LGPL-2.1-or-later`. MIT is compatible with both GPLv2 and LGPL-2.1 when
-  libmpv is dynamically linked, so rsmpv does not need to relicense itself; if you redistribute a
+  libmpv is dynamically linked, so Octoplay does not need to relicense itself; if you redistribute a
   bundled libmpv build, comply with mpv's own licence terms for that binary.

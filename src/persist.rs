@@ -8,10 +8,10 @@ pub(crate) const RECENT_SHOWN: usize = 4;
 pub(crate) fn state_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
         if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("rsmpv"));
+            return Some(PathBuf::from(dir).join("octoplay"));
         }
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/rsmpv"))
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/octoplay"))
 }
 
 pub(crate) fn escape_field(raw: &str) -> String {

@@ -87,7 +87,7 @@ pub(crate) fn spawn_thumb_worker(
         .name("rune-mpv-thumb".into())
         .spawn(move || {
             if let Err(e) = thumb_loop(surface, shared, frames) {
-                eprintln!("rsmpv: thumbnail worker stopped: {e}");
+                eprintln!("octoplay: thumbnail worker stopped: {e}");
             }
         })
         .ok();
@@ -161,7 +161,7 @@ fn thumb_loop(
     let stride = row_stride(w);
     let row_bytes = w as usize * 4;
     let total = row_bytes * h as usize;
-    let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
+    let debug = std::env::var_os("OCTOPLAY_RENDER_DEBUG").is_some();
     let wake = Wake::new();
     let mut engine: Option<ThumbEngine> = None;
     let mut current_target = String::new();
@@ -206,7 +206,7 @@ fn thumb_loop(
             continue;
         }
         if debug {
-            eprintln!("rsmpv: thumb request target={target} time={time:.2} gen={generation}");
+            eprintln!("octoplay: thumb request target={target} time={time:.2} gen={generation}");
         }
 
         if engine.is_none() {
@@ -245,7 +245,7 @@ fn thumb_loop(
                 let loaded = mpv.get_property::<bool>("file-loaded").unwrap_or(false);
                 let dh = mpv.get_property::<i64>("dheight").unwrap_or(0);
                 eprintln!(
-                    "rsmpv: thumb loaded file-loaded={loaded} dims={}x{}",
+                    "octoplay: thumb loaded file-loaded={loaded} dims={}x{}",
                     loaded_dw, dh
                 );
             }
@@ -268,7 +268,7 @@ fn thumb_loop(
             let pos = mpv.get_property::<f64>("time-pos").unwrap_or(-1.0);
             let paused = mpv.get_property::<bool>("pause").unwrap_or(false);
             eprintln!(
-                "rsmpv: thumb seek {target_time:.2} err={seek_err:?} duration={duration:.2} pos={pos:.2} paused={paused}"
+                "octoplay: thumb seek {target_time:.2} err={seek_err:?} duration={duration:.2} pos={pos:.2} paused={paused}"
             );
         }
 
@@ -294,13 +294,13 @@ fn thumb_loop(
             let flags = rc.update();
             if debug && (flags != 0 || polls <= 3) {
                 eprintln!(
-                    "rsmpv: thumb poll={polls} flags={flags} seeking={seeking} pos={pos:.2} target={target_time:.2} near={near_target}"
+                    "octoplay: thumb poll={polls} flags={flags} seeking={seeking} pos={pos:.2} target={target_time:.2} near={near_target}"
                 );
             }
             if flags & (libmpv2_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) != 0 {
                 let render_err = rc.render_software(w, h, stride, scratch.as_mut_ptr());
                 if debug {
-                    eprintln!("rsmpv: thumb render err={render_err} near={near_target}");
+                    eprintln!("octoplay: thumb render err={render_err} near={near_target}");
                 }
                 if render_err >= 0 {
                     if near_target {

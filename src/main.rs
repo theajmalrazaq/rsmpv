@@ -1,4 +1,4 @@
-//! Rune MPV — a native desktop video player.
+//! Octoplay — a native desktop video player.
 //!
 //! * **mpv** (via `libmpv`) does the heavy lifting: demuxing, decoding, audio output,
 //!   subtitles, seeking and timing.
@@ -54,7 +54,7 @@ fn main() {
             ("loading", scene_loading),
             ("audioonly", scene_audioonly),
         ],
-        ..AppSpec::new("Rune MPV", (1280.0, 760.0), state, view)
+        ..AppSpec::new("Octoplay", (1280.0, 760.0), state, view)
     };
     App::new(spec).run();
 }
