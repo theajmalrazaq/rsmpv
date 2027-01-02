@@ -2,6 +2,7 @@
 name = "rsmpv"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "rsmpv — a native desktop video player built with Rust, mpv (libmpv) and Rune UI"
 
 [features]

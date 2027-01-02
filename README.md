@@ -129,20 +129,39 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
 
 ## Layout
 
-- `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
-  Lucide icon set, view tree (top bar, transport/scrub bar, chapters/glass panels), and headless
-  preview scenes (`--scene playing|paused|speed|audio|chapters|playlist|resume|recent|settings|shortcuts|hover|loading|audioonly|empty --snap out.png`).
+- `src/main.rs` — module wiring and the Rune `AppSpec` entry point.
+- `src/player.rs` — libmpv setup, app state, playlist/queue, resume/recent persistence, property
+  polling, key handling and native open/subtitle dialogs.
+- `src/render/` — the video render bridge:
+  - `mod.rs` — render worker lifecycle, shared render targets, resolution selection and its tests;
+  - `gpu.rs` — dmabuf zero-copy and GPU readback frame loop;
+  - `sw.rs` — libmpv software renderer fallback;
+  - `thumb.rs` — background hover-preview worker;
+  - `ffi.rs`, `egl.rs`, `buffer.rs` — small safe wrappers that keep `unsafe` FFI/EGL/GL/alloc code
+    isolated from the rest of the player.
+- `src/ui/` — Rune interface: `theme.rs` (palette/type scale), `widgets.rs` (top/bottom chrome,
+  scrub bar, hover preview), `panels.rs` (speed/audio/chapters/playlist/settings/shortcuts),
+  `screens.rs` (landing, cover, audio stage, root view) and `scenes.rs` (headless preview scenes for
+  `--scene playing|paused|speed|audio|chapters|playlist|resume|recent|settings|shortcuts|hover|loading|audioonly|empty --snap out.png`).
   Preview snapshots use Rune's dev tooling and require `--features dev-tools` in a debug build.
+- `src/icons.rs` — Lucide icon set (ISC licence).
+- `src/model.rs`, `src/util.rs`, `src/persist.rs`, `src/clock.rs` — shared value types, pure
+  formatting/media/chapter helpers, saved-state parsing and the local-time wrapper. Unit tests live
+  beside the pure logic they cover, not in `main.rs`.
 - `packaging/` — desktop entry and app icon.
 - `install.sh` — per-user installer.
 - `.github/workflows/build.yml` — GitHub Actions Linux build, artifact upload and tag releases.
 
 ## Notes
 
-- Rune is pinned to git revision `5829e585e00e5fc57e385350ac45af458e11abe5` with default features
-  off; the release build enables `native-file-dialog`, native surfaces, icons/text, retained paint
-  and partial damage only. The `dev-tools` Cargo feature adds Rune's `devtools` tooling for local
-  scene snapshots.
+- **Rune is pre-release and pinned to one commit.** The UI depends on Rune's git revision
+  `5829e585e00e5fc57e385350ac45af458e11abe5` (default features off; the release build enables
+  `native-file-dialog`, native surfaces, icons/text, retained paint and partial damage only). Rune
+  has no stable API yet, so expect upgrade work when moving to a newer revision. The `dev-tools`
+  Cargo feature adds Rune's `devtools` tooling for local scene snapshots.
+- **`unsafe` is isolated.** The rest of the player is safe Rust; raw EGL/OpenGL/libmpv-render FFI,
+  aligned allocation and the local-time call are confined to `src/render/ffi.rs`,
+  `src/render/egl.rs`, `src/render/buffer.rs` and `src/clock.rs`, each behind safe wrappers.
 - The render context must exist before a file is opened; `state()` waits for the render worker
   handshake before calling `loadfile` so mpv always configures video output.
 - The render worker caches video dimensions and reads the physical window size / fit mode from
@@ -164,3 +183,15 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
   are OpenGL and software rather than a host-Vulkan-surface renderer. A separate mpv window would
   drop the integrated controls and overlay layout, so the dmabuf → Rune `NativeSurface` path is the
   integrated zero-copy route used here.
+
+## Licence
+
+rsmpv itself is released under the [MIT License](LICENSE). The dependencies keep their own terms:
+
+- **Rune** (UI framework) is MIT-licensed.
+- **Lucide** icons are ISC-licensed (glyph paths are embedded in `src/icons.rs`).
+- **libmpv / mpv** is dynamically linked at runtime. The `libmpv2` / `libmpv2-sys` crates are
+  LGPL-2.1, while a system mpv package is typically built with GPL features and is
+  `GPL-2.0-or-later AND LGPL-2.1-or-later`. MIT is compatible with both GPLv2 and LGPL-2.1 when
+  libmpv is dynamically linked, so rsmpv does not need to relicense itself; if you redistribute a
+  bundled libmpv build, comply with mpv's own licence terms for that binary.
