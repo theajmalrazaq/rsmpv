@@ -19,6 +19,15 @@ API. The active path is shown in the Settings panel.
 
 - Full-window player with a dark, cinematic overlay UI (glass top/bottom scrims, glass popover panels).
 - Playback controls: play/pause, ±10 s skip, scrub bar with drag-to-seek, volume slider and mute, loop.
+- **Playlist / queue**: pass several files or folders on the command line or drop multiple
+  files/folders onto the window; folders are expanded recursively into sorted media files. Use the
+  top-bar playlist button to open the queue and click any item to jump, `N` / `B` for next/previous,
+  and let playback auto-advance when a file ends. Toggle **Shuffle** (`X`) and **Repeat playlist**
+  (`R`); `L` still loops the current file.
+- **Resume playback & recent files**: playback positions and the recent list are saved to
+  `$XDG_STATE_HOME/rsmpv/state.tsv` (default `~/.local/state/rsmpv/state.tsv`). Reopening a file with
+  a saved position pauses on a cover with **Resume from mm:ss** and **Start over** buttons, and the
+  landing screen lists recent files with their saved timestamp.
 - **Video chapters**: chapter segments on the seek bar, current chapter label, a scrollable chapter
   panel with click-to-jump, and `PageUp` / `PageDown` chapter navigation.
 - **Streaming links**: pass a URL on the command line or copy one to the clipboard and press `U` /
@@ -36,8 +45,8 @@ API. The active path is shown in the Settings panel.
 - **Settings** panel: quality (Native default renders at the physical pixel size of the displayed
   video rectangle with no resolution cap, plus 1080p / 720p / 480p caps for low-power machines),
   picture fit (`Fit` / `Fill` / `Stretch`), sound, loop, fullscreen, and open media.
-- Drag and drop files (or a URL copied as a link and pasted via `U`) to play them; native open-file
-  dialog (`O` / `Ctrl+O`).
+- Drag and drop one or many files/folders (or a URL copied as a link and pasted via `U`) to play
+  them; native open-file dialog (`O` / `Ctrl+O`).
 - Audio-only files get an ambient artwork stage. Paused playback shows a cinematic cover over the
   paused frame with title, metadata and a resume button; loading shows a warm cover with
   "Starting playback".
@@ -88,8 +97,9 @@ cargo run --features dev-tools -- --scene playing --snap out.png
 ## Usage
 
 ```bash
-rsmpv                 # open the window, then drop a file or press O
-rsmpv video.mp4       # start playing a file
+rsmpv                         # open the window, then drop files or press O
+rsmpv video.mp4               # start playing a file
+rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
 ```
 
 ### Keyboard shortcuts
@@ -102,7 +112,10 @@ rsmpv video.mp4       # start playing a file
 | `<` / `>` (or `[` / `]`) | Speed down / up |
 | `S` | Cycle playback speed |
 | `M` | Mute / unmute |
-| `L` | Toggle loop |
+| `L` | Toggle loop current file |
+| `N` / `B` | Next / previous playlist item |
+| `R` | Toggle repeat playlist |
+| `X` | Toggle shuffle playlist |
 | `C` | Audio & subtitles panel |
 | `?` | Keyboard shortcuts panel |
 | `F` | Toggle fullscreen |
@@ -118,7 +131,7 @@ rsmpv video.mp4       # start playing a file
 
 - `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
   Lucide icon set, view tree (top bar, transport/scrub bar, chapters/glass panels), and headless
-  preview scenes (`--scene playing|paused|speed|audio|chapters|settings|shortcuts|hover|loading|audioonly|empty --snap out.png`).
+  preview scenes (`--scene playing|paused|speed|audio|chapters|playlist|resume|recent|settings|shortcuts|hover|loading|audioonly|empty --snap out.png`).
   Preview snapshots use Rune's dev tooling and require `--features dev-tools` in a debug build.
 - `packaging/` — desktop entry and app icon.
 - `install.sh` — per-user installer.

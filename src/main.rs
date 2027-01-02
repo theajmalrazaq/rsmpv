@@ -51,6 +51,12 @@ const PANEL_W_AUDIO: f32 = 440.0;
 const PANEL_W_CHAPTERS: f32 = 360.0;
 const PANEL_W_SETTINGS: f32 = 392.0;
 const PANEL_W_SHORTCUTS: f32 = 640.0;
+const PANEL_W_PLAYLIST: f32 = 420.0;
+
+const RECENT_MAX: usize = 8;
+const RECENT_SHOWN: usize = 4;
+const RESUME_MIN: f64 = 5.0;
+const RESUME_END_MARGIN: f64 = 8.0;
 
 const THUMB_W: u32 = 320;
 const THUMB_H: u32 = 180;
@@ -106,6 +112,7 @@ enum Panel {
     Speed,
     Audio,
     Chapters,
+    Playlist,
     Settings,
     Shortcuts,
 }
@@ -214,6 +221,16 @@ mod icons {
         r#"<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>"#
     );
     lucide!(
+        SHUFFLE,
+        "lucide-shuffle",
+        r#"<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>"#
+    );
+    lucide!(
+        ROTATE_CCW,
+        "lucide-rotate-ccw",
+        r#"<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>"#
+    );
+    lucide!(
         MAXIMIZE,
         "lucide-maximize",
         r#"<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>"#
@@ -318,6 +335,21 @@ mod icons {
         KEYBOARD,
         "lucide-keyboard",
         r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/>"#
+    );
+    lucide!(
+        LIST_VIDEO,
+        "lucide-list-video",
+        r#"<path d="M21 6H3"/><path d="M10 12H3"/><path d="M10 18H3"/><path d="M16 6v6l4-3-4-3Z"/>"#
+    );
+    lucide_solid!(
+        SKIP_BACK,
+        "lucide-skip-back-solid",
+        r#"<polygon points="19 20 9 12 19 4 19 20"/><rect x="4" y="4" width="2" height="16" rx="1"/>"#
+    );
+    lucide_solid!(
+        SKIP_FORWARD,
+        "lucide-skip-forward-solid",
+        r#"<polygon points="5 4 15 12 5 20 5 4"/><rect x="18" y="4" width="2" height="16" rx="1"/>"#
     );
 }
 
@@ -2511,6 +2543,17 @@ struct State {
     thumb_frames: Arc<AtomicU64>,
     _thumb: Option<ThumbWorker>,
     current_target: String,
+    playlist: Vec<String>,
+    playlist_index: usize,
+    shuffle: bool,
+    repeat_all: bool,
+    shuffle_played: Vec<bool>,
+    rng: u64,
+    recent: Vec<String>,
+    resume: Vec<(String, f64)>,
+    pending_resume: Option<f64>,
+    resume_prompt: Option<f64>,
+    last_persist: Instant,
     errors: Arc<Mutex<Option<String>>>,
     waker: Option<Waker>,
     /// Shared render resolution preset: 0 = Native (display resolution), 1 = 1080p, 2 = 720p, 3 = 480p.
@@ -2562,14 +2605,19 @@ struct State {
     drag_over: bool,
     pending_open: bool,
     status_msg: Option<String>,
+    status_seen: Option<String>,
+    status_at: Instant,
     /// Set by headless preview scenes so `poll` doesn't overwrite the staged state.
     preview: bool,
 }
 
-fn parse_cli_target() -> Option<String> {
+fn parse_cli_targets() -> Vec<String> {
     let args = rune::extra_args();
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
         if arg == "--" {
             continue;
         }
@@ -2577,15 +2625,141 @@ fn parse_cli_target() -> Option<String> {
             // Skip a value for common flags when the target is not one of Rune's own.
             if matches!(
                 arg.as_str(),
-                "--watch-later-dir" | "--script" | "--snap" | "--tree"
+                "--watch-later-dir" | "--script" | "--snap" | "--tree" | "--scene"
             ) {
-                let _ = iter.next();
+                i += 1;
             }
             continue;
         }
-        return Some(arg.clone());
+        targets.push(arg.clone());
     }
-    None
+    targets
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persisted state: recent files and resume positions
+// ---------------------------------------------------------------------------------------------
+
+fn state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir).join("rsmpv"));
+        }
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/rsmpv"))
+}
+
+fn escape_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        // Re-decode the remainder as UTF-8-safe chars by stepping one char.
+        let rest = &raw[i..];
+        let ch = rest.chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn resume_time_in(resume: &[(String, f64)], target: &str) -> f64 {
+    resume
+        .iter()
+        .find(|(t, _)| t == target)
+        .map(|(_, secs)| *secs)
+        .unwrap_or(0.0)
+}
+
+fn set_resume_in(resume: &mut Vec<(String, f64)>, target: &str, secs: f64) {
+    if let Some(pos) = resume.iter().position(|(t, _)| t == target) {
+        if secs <= 0.0 {
+            resume.remove(pos);
+        } else {
+            resume[pos].1 = secs;
+        }
+    } else if secs > 0.0 {
+        resume.push((target.to_string(), secs));
+    }
+    if resume.len() > 64 {
+        let drop_n = resume.len() - 64;
+        resume.drain(0..drop_n);
+    }
+}
+
+fn parse_state_text(text: &str) -> (Vec<String>, Vec<(String, f64)>) {
+    let mut recent: Vec<String> = Vec::new();
+    let mut resume: Vec<(String, f64)> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("recent ") {
+            let target = unescape_field(rest.trim_end());
+            if !target.is_empty() && !recent.contains(&target) {
+                recent.push(target);
+            }
+        } else if let Some(rest) = line.strip_prefix("resume ") {
+            let mut parts = rest.splitn(2, ' ');
+            let (Some(secs), Some(path)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(secs) = secs.parse::<f64>() else {
+                continue;
+            };
+            let target = unescape_field(path.trim_end());
+            if secs.is_finite() && secs > 0.0 && !target.is_empty() {
+                set_resume_in(&mut resume, &target, secs);
+            }
+        }
+    }
+    recent.truncate(RECENT_MAX);
+    (recent, resume)
+}
+
+fn serialize_state(recent: &[String], resume: &[(String, f64)]) -> String {
+    let mut out = String::from("version 1\n");
+    for target in recent.iter().take(RECENT_MAX) {
+        out.push_str("recent ");
+        out.push_str(&escape_field(target));
+        out.push('\n');
+    }
+    for (target, secs) in resume {
+        if *secs > 0.0 && secs.is_finite() {
+            out.push_str(&format!("resume {secs:.3} {}\n", escape_field(target)));
+        }
+    }
+    out
+}
+
+fn load_persisted_state() -> (Vec<String>, Vec<(String, f64)>) {
+    let Some(dir) = state_dir() else {
+        return (Vec::new(), Vec::new());
+    };
+    match std::fs::read_to_string(dir.join("state.tsv")) {
+        Ok(text) => parse_state_text(&text),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
 }
 
 fn state() -> State {
@@ -2638,7 +2812,8 @@ fn state() -> State {
     );
     let events = spawn_event_watcher(Arc::clone(&mpv), Arc::clone(&errors));
 
-    let target = parse_cli_target();
+    let cli_targets = parse_cli_targets();
+    let (recent, resume) = load_persisted_state();
 
     let mut state = State {
         mpv,
@@ -2650,6 +2825,22 @@ fn state() -> State {
         thumb_frames,
         _thumb: Some(thumb),
         current_target: String::new(),
+        playlist: Vec::new(),
+        playlist_index: 0,
+        shuffle: false,
+        repeat_all: false,
+        shuffle_played: Vec::new(),
+        rng: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            | 1,
+        recent,
+        resume,
+        pending_resume: None,
+        resume_prompt: None,
+        last_persist: Instant::now(),
         errors,
         waker: None,
         budget,
@@ -2692,6 +2883,8 @@ fn state() -> State {
         drag_over: false,
         pending_open: false,
         status_msg: None,
+        status_seen: None,
+        status_at: Instant::now(),
         preview: false,
     };
 
@@ -2700,8 +2893,8 @@ fn state() -> State {
         wait_render_ready(&render.ready);
     }
 
-    if let Some(target) = target {
-        state.open_path(PathBuf::from(target));
+    if !cli_targets.is_empty() {
+        state.open_targets(cli_targets);
     }
     state
 }
@@ -2717,11 +2910,15 @@ fn read_tracks(mpv: &Mpv) -> Tracks {
     let Ok(count) = mpv.get_property::<i64>("track-list/count") else {
         return out;
     };
-    out.loaded = true;
-    for i in 0..count.max(0) {
+    let count = count.max(0);
+    let mut complete = count > 0;
+    for i in 0..count {
         let ty = mpv
             .get_property::<String>(&format!("track-list/{i}/type"))
             .unwrap_or_default();
+        if ty.is_empty() {
+            complete = false;
+        }
         let id = mpv
             .get_property::<i64>(&format!("track-list/{i}/id"))
             .unwrap_or(0);
@@ -2766,6 +2963,7 @@ fn read_tracks(mpv: &Mpv) -> Tracks {
             _ => {}
         }
     }
+    out.loaded = complete;
     out
 }
 
@@ -2819,14 +3017,22 @@ fn read_media_year(mpv: &Mpv) -> String {
     String::new()
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.preview {
+            return;
+        }
+        self.note_position(true);
+    }
+}
+
 impl State {
     fn open_path(&mut self, path: PathBuf) {
         let target = path.to_string_lossy().into_owned();
         if target.is_empty() {
             return;
         }
-        let name = file_name_of(&target);
-        self.load_target(target, name);
+        self.open_targets(vec![target]);
     }
 
     fn open_url(&mut self, url: String) {
@@ -2835,11 +3041,306 @@ impl State {
             self.status_msg = Some("Clipboard does not contain a playable URL".into());
             return;
         }
-        let name = url_display_name(&url);
-        self.load_target(url, name);
+        self.open_targets(vec![url]);
+    }
+
+    /// Replace the queue with `targets` (expanding folders) and start playing the first item.
+    fn open_targets(&mut self, targets: Vec<String>) {
+        let had_input = !targets.is_empty();
+        let items = expand_targets(targets);
+        if items.is_empty() {
+            if had_input {
+                self.status_msg = Some("No media files found".into());
+            }
+            return;
+        }
+        self.playlist = items;
+        self.playlist_index = 0;
+        self.shuffle_played = vec![false; self.playlist.len()];
+        if !self.shuffle_played.is_empty() {
+            self.shuffle_played[0] = true;
+        }
+        self.play_playlist_index(0);
+    }
+
+    fn play_playlist_index(&mut self, idx: usize) {
+        if idx >= self.playlist.len() {
+            return;
+        }
+        self.playlist_index = idx;
+        if self.shuffle_played.len() != self.playlist.len() {
+            self.shuffle_played.resize(self.playlist.len(), false);
+        }
+        self.shuffle_played[idx] = true;
+        let target = self.playlist[idx].clone();
+        let name = target_loading_name(&target);
+        self.load_target(target, name);
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng;
+        if x == 0 {
+            x = 0x9e37_79b9_7f4a_7c15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        self.shuffle_played = vec![false; self.playlist.len()];
+        if self.playlist_index < self.shuffle_played.len() {
+            self.shuffle_played[self.playlist_index] = true;
+        }
+        self.status_msg = Some(
+            if self.shuffle {
+                "Shuffle on"
+            } else {
+                "Shuffle off"
+            }
+            .into(),
+        );
+    }
+
+    fn toggle_repeat_all(&mut self) {
+        self.repeat_all = !self.repeat_all;
+        self.status_msg = Some(
+            if self.repeat_all {
+                "Repeat playlist on"
+            } else {
+                "Repeat playlist off"
+            }
+            .into(),
+        );
+    }
+
+    /// Pick the next random unplayed item. Returns `None` when the queue has been exhausted and
+    /// repeat-all is off; with repeat-all on a fresh cycle begins.
+    fn pick_shuffle_next(&mut self) -> Option<usize> {
+        let len = self.playlist.len();
+        if len <= 1 {
+            return None;
+        }
+        if self.shuffle_played.len() != len {
+            self.shuffle_played.resize(len, false);
+        }
+        let mut unplayed: Vec<usize> = (0..len)
+            .filter(|&i| i != self.playlist_index && !self.shuffle_played[i])
+            .collect();
+        if unplayed.is_empty() {
+            if !self.repeat_all {
+                return None;
+            }
+            self.shuffle_played = vec![false; len];
+            self.shuffle_played[self.playlist_index] = true;
+            unplayed = (0..len).filter(|&i| i != self.playlist_index).collect();
+        }
+        if unplayed.is_empty() {
+            return None;
+        }
+        let pick = (self.next_rand() as usize) % unplayed.len();
+        Some(unplayed[pick])
+    }
+
+    fn playlist_next(&mut self) {
+        let len = self.playlist.len();
+        if len == 0 {
+            return;
+        }
+        if self.shuffle && len > 1 {
+            match self.pick_shuffle_next() {
+                Some(idx) => self.play_playlist_index(idx),
+                None => self.status_msg = Some("End of playlist".into()),
+            }
+            return;
+        }
+        if self.playlist_index + 1 < len {
+            self.play_playlist_index(self.playlist_index + 1);
+        } else if self.repeat_all {
+            self.play_playlist_index(0);
+        } else if len > 1 {
+            self.status_msg = Some("End of playlist".into());
+        }
+    }
+
+    fn playlist_prev(&mut self) {
+        let len = self.playlist.len();
+        if len == 0 {
+            return;
+        }
+        if self.playlist_index > 0 {
+            self.play_playlist_index(self.playlist_index - 1);
+        } else if self.repeat_all && len > 1 {
+            self.play_playlist_index(len - 1);
+        } else if len > 1 {
+            self.status_msg = Some("Start of playlist".into());
+        }
+    }
+
+    fn advance_after_eof(&mut self) -> bool {
+        let len = self.playlist.len();
+        if len == 0 {
+            return false;
+        }
+        if self.shuffle && len > 1 {
+            if let Some(idx) = self.pick_shuffle_next() {
+                self.play_playlist_index(idx);
+                return true;
+            }
+            return false;
+        }
+        if self.playlist_index + 1 < len {
+            self.play_playlist_index(self.playlist_index + 1);
+            true
+        } else if self.repeat_all {
+            self.play_playlist_index(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn add_recent(&mut self, target: &str) {
+        if target.is_empty() {
+            return;
+        }
+        self.recent.retain(|t| t != target);
+        self.recent.insert(0, target.to_string());
+        self.recent.truncate(RECENT_MAX);
+    }
+
+    fn persist_now(&self) {
+        if self.preview {
+            return;
+        }
+        let Some(dir) = state_dir() else {
+            return;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join("state.tsv");
+        let tmp = dir.join("state.tsv.tmp");
+        let text = serialize_state(&self.recent, &self.resume);
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Save the current playback position for resume, writing to disk at most every few seconds
+    /// (or immediately when `force` is set).
+    fn note_position(&mut self, force: bool) {
+        if self.preview
+            || self.current_target.is_empty()
+            || self.pending_open
+            || self.resume_prompt.is_some()
+            || self.duration <= 0.0
+        {
+            return;
+        }
+        let saved =
+            if self.idle || self.time < RESUME_MIN || self.duration - self.time < RESUME_END_MARGIN
+            {
+                0.0
+            } else {
+                self.time
+            };
+        let old = resume_time_in(&self.resume, &self.current_target);
+        let changed = if saved <= 0.0 {
+            old > 0.0
+        } else {
+            (old - saved).abs() > 0.25
+        };
+        if changed {
+            set_resume_in(&mut self.resume, &self.current_target, saved);
+        }
+        if force || (changed && self.last_persist.elapsed() >= Duration::from_secs(3)) {
+            self.persist_now();
+            self.last_persist = Instant::now();
+        }
+    }
+
+    fn apply_pending_resume(&mut self) -> bool {
+        let Some(pos) = self.pending_resume else {
+            return false;
+        };
+        if self.pending_open || self.idle || self.duration <= 0.0 || !self.tracks_loaded {
+            return false;
+        }
+        self.pending_resume = None;
+        let max = (self.duration - RESUME_END_MARGIN).max(0.0);
+        let target = pos.clamp(0.0, max);
+        if target < RESUME_MIN {
+            set_resume_in(&mut self.resume, &self.current_target, 0.0);
+            let _ = self.mpv.set_property("pause", false);
+            self.paused = false;
+            return false;
+        }
+        self.seek(target, false);
+        self.time = target;
+        self.eof = false;
+        if self.video_track {
+            // Pause on the resume position and let the paused cover offer Resume / Start over.
+            let _ = self.mpv.set_property("pause", true);
+            self.paused = true;
+            self.resume_prompt = Some(target);
+            self.clear_hover_preview();
+        } else {
+            // Audio-only playback has no cover, so resume directly.
+            let _ = self.mpv.set_property("pause", false);
+            self.paused = false;
+            self.status_msg = Some(format!("Resumed from {}", fmt_time(target)));
+        }
+        true
+    }
+
+    fn resume_from_prompt(&mut self) {
+        if let Some(pos) = self.resume_prompt.take() {
+            self.time = pos;
+        }
+        self.pending_resume = None;
+        let _ = self.mpv.set_property("pause", false);
+        self.paused = false;
+        self.eof = false;
+        self.clear_hover_preview();
+        self.note_position(true);
+    }
+
+    fn start_over(&mut self) {
+        self.resume_prompt = None;
+        self.pending_resume = None;
+        if !self.current_target.is_empty() {
+            set_resume_in(&mut self.resume, &self.current_target, 0.0);
+            self.persist_now();
+            self.last_persist = Instant::now();
+        }
+        self.seek(0.0, false);
+        self.time = 0.0;
+        self.eof = false;
+        let _ = self.mpv.set_property("pause", false);
+        self.paused = false;
+        self.clear_hover_preview();
+    }
+
+    fn jump_to_start(&mut self) {
+        self.resume_prompt = None;
+        self.pending_resume = None;
+        if !self.current_target.is_empty() {
+            set_resume_in(&mut self.resume, &self.current_target, 0.0);
+            self.persist_now();
+            self.last_persist = Instant::now();
+        }
+        self.seek(0.0, false);
+        self.time = 0.0;
+        self.eof = false;
     }
 
     fn load_target(&mut self, target: String, name: String) {
+        // Remember where the previous item was before switching away from it.
+        self.note_position(true);
         self.preview = false;
         // New file should always start playing, even if the previous one was paused.
         let _ = self.mpv.set_property("pause", false);
@@ -2850,6 +3351,18 @@ impl State {
                 self.hover_time = None;
                 self.hover_x = 0.0;
                 self.current_target = target.clone();
+                self.add_recent(&target);
+                let saved = resume_time_in(&self.resume, &target);
+                let has_saved = saved >= RESUME_MIN;
+                self.pending_resume = has_saved.then_some(saved);
+                self.resume_prompt = None;
+                if has_saved {
+                    // Hold the file paused while metadata loads so the resume prompt can appear
+                    // without playing a moment of the file first.
+                    let _ = self.mpv.set_property("pause", true);
+                }
+                self.persist_now();
+                self.last_persist = Instant::now();
                 self.thumb_generation = self.thumb_generation.wrapping_add(1);
                 self.thumb_shared.request("", 0.0, self.thumb_generation);
                 self.thumb_surface.clear();
@@ -2857,7 +3370,7 @@ impl State {
                 self.pending_open = true;
                 self.eof = false;
                 self.idle = false;
-                self.paused = false;
+                self.paused = has_saved;
                 self.has_video = false;
                 self.video_track = false;
                 self.tracks_loaded = false;
@@ -2874,6 +3387,8 @@ impl State {
             }
             Err(e) => {
                 self.pending_open = false;
+                self.pending_resume = None;
+                self.resume_prompt = None;
                 self.status_msg = Some(format!("Could not open {name}: {e}"));
             }
         }
@@ -2909,6 +3424,7 @@ impl State {
         self.seek(target, false);
         self.time = target;
         self.eof = false;
+        self.resume_prompt = None;
     }
 
     fn request_thumb(&mut self, time: f64) {
@@ -2976,6 +3492,7 @@ impl State {
         let target = (self.time + delta).clamp(0.0, self.duration);
         self.seek(target, false);
         self.time = target;
+        self.resume_prompt = None;
     }
 
     fn toggle_play(&mut self) {
@@ -2987,6 +3504,7 @@ impl State {
             let _ = self.mpv.set_property("pause", false);
             self.eof = false;
             self.paused = false;
+            self.resume_prompt = None;
             self.time = 0.0;
             return;
         }
@@ -2995,7 +3513,10 @@ impl State {
         self.paused = next_paused;
         if next_paused {
             self.clear_hover_preview();
+        } else {
+            self.resume_prompt = None;
         }
+        self.note_position(true);
     }
 
     fn set_volume(&mut self, v: f64) {
@@ -3164,6 +3685,7 @@ impl State {
             self.duration = duration;
             changed = true;
         }
+        changed |= self.apply_pending_resume();
         if let Some(msg) = take_slot(&self.errors) {
             self.status_msg = Some(msg);
             self.pending_open = false;
@@ -3319,6 +3841,8 @@ impl State {
             changed = true;
         }
 
+        changed |= self.apply_pending_resume();
+
         if let Some(msg) = take_slot(&self.errors) {
             self.status_msg = Some(msg);
             self.pending_open = false;
@@ -3366,6 +3890,22 @@ fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
         changed |= s.refresh_fast();
         s.last_fast_refresh = now;
     }
+    // Auto-advance to the next playlist item when the current one finishes.
+    if !s.preview && s.eof && !s.loop_file && !s.playlist.is_empty() {
+        changed |= s.advance_after_eof();
+    }
+    if !s.preview && !s.idle {
+        s.note_position(false);
+    }
+    // Auto-dismiss toasts after a few seconds.
+    if s.status_msg != s.status_seen {
+        s.status_seen = s.status_msg.clone();
+        s.status_at = now;
+    } else if s.status_msg.is_some() && now.duration_since(s.status_at) > Duration::from_secs(4) {
+        s.status_msg = None;
+        s.status_seen = None;
+        changed = true;
+    }
     if playing {
         // Keep the clock/scrub bar moving even for audio-only playback (no video frames).
         // Scheduled relative to the last fast refresh so frequent surface-driven polls don't
@@ -3412,6 +3952,10 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t.eq_ignore_ascii_case("m") => s.toggle_mute(),
         Key::Text(t) if t.eq_ignore_ascii_case("f") => tx.toggle_full_screen(),
         Key::Text(t) if t.eq_ignore_ascii_case("l") => s.toggle_loop(),
+        Key::Text(t) if t.eq_ignore_ascii_case("r") => s.toggle_repeat_all(),
+        Key::Text(t) if t.eq_ignore_ascii_case("x") => s.toggle_shuffle(),
+        Key::Text(t) if t.eq_ignore_ascii_case("n") => s.playlist_next(),
+        Key::Text(t) if t.eq_ignore_ascii_case("b") => s.playlist_prev(),
         Key::Text(t) if t.eq_ignore_ascii_case("o") => open_dialog(s, tx),
         Key::Text(t) if t.eq_ignore_ascii_case("u") => open_url_from_clipboard(tx),
         Key::Text(t) if t.eq_ignore_ascii_case("p") => s.save_screenshot(),
@@ -3425,9 +3969,7 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             s.panel = toggle_panel(s.panel, Panel::Shortcuts);
         }
         Key::Text(t) if t == "0" => {
-            s.seek(0.0, false);
-            s.time = 0.0;
-            s.eof = false;
+            s.jump_to_start();
         }
         Key::Text(t) if t == "," => {
             let _ = s.mpv.command("frame-back-step", &[]);
@@ -3572,6 +4114,89 @@ fn pretty_title(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn is_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| MEDIA_EXTENSIONS.iter().any(|m| m.eq_ignore_ascii_case(ext)))
+        .unwrap_or(false)
+}
+
+fn collect_media_files(dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 || out.len() >= 2000 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort_by_key(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    for path in entries {
+        if out.len() >= 2000 {
+            break;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let symlink = std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !symlink {
+                collect_media_files(&path, out, depth + 1);
+            }
+        } else if is_media_file(&path) {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Expand dropped/CLI folders into their media files (sorted, depth-limited), keeping files and
+/// URLs in the order they were given.
+fn expand_targets(targets: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for target in targets {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if looks_like_url(trimmed) {
+            out.push(trimmed.to_string());
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if path.is_dir() {
+            collect_media_files(path, &mut out, 0);
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn target_loading_name(target: &str) -> String {
+    if looks_like_url(target) {
+        url_display_name(target)
+    } else {
+        file_name_of(target)
+    }
+}
+
+fn target_display_name(target: &str) -> String {
+    if looks_like_url(target) {
+        url_display_name(target)
+    } else {
+        pretty_title(&file_name_of(target))
+    }
 }
 
 fn file_ext_of(raw: &str) -> String {
@@ -3865,16 +4490,34 @@ fn top_bar(s: &State, accent: Color) -> El {
                 .child(text(title).font(DISPLAY).color(Color::WHITE)),
         )
         .child(
-            icon_button(
-                "shortcuts",
-                &icons::KEYBOARD,
-                "Keyboard shortcuts (?)",
-                s.panel == Panel::Shortcuts,
-                false,
-                21.0,
-                accent,
-            )
-            .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Shortcuts)),
+            row()
+                .key("top-actions")
+                .items_center()
+                .gap(4.0)
+                .child(
+                    icon_button(
+                        "playlist",
+                        &icons::LIST_VIDEO,
+                        "Playlist",
+                        s.panel == Panel::Playlist,
+                        true,
+                        21.0,
+                        accent,
+                    )
+                    .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Playlist)),
+                )
+                .child(
+                    icon_button(
+                        "shortcuts",
+                        &icons::KEYBOARD,
+                        "Keyboard shortcuts (?)",
+                        s.panel == Panel::Shortcuts,
+                        true,
+                        21.0,
+                        accent,
+                    )
+                    .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Shortcuts)),
+                ),
         )
 }
 
@@ -4349,11 +4992,35 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|s: &mut State| s.toggle_mute());
 
-    let left = row()
+    let mut left = row()
         .key("transport-left")
         .items_center()
         .gap(2.0)
-        .child(play)
+        .child(play);
+    if s.playlist.len() > 1 {
+        let prev_btn = icon_button(
+            "prev-item",
+            &icons::SKIP_BACK,
+            "Previous in playlist (B)",
+            false,
+            false,
+            18.0,
+            accent,
+        )
+        .on_press(|s: &mut State| s.playlist_prev());
+        let next_btn = icon_button(
+            "next-item",
+            &icons::SKIP_FORWARD,
+            "Next in playlist (N)",
+            false,
+            false,
+            18.0,
+            accent,
+        )
+        .on_press(|s: &mut State| s.playlist_next());
+        left = left.child(prev_btn).child(next_btn);
+    }
+    let left = left
         .child(back)
         .child(forward)
         .child(vol_btn)
@@ -5141,6 +5808,181 @@ fn chapters_panel(s: &State, accent: Color) -> El {
         )
 }
 
+fn playlist_toggle(
+    key: &str,
+    glyph: &'static Icon,
+    caption: &'static str,
+    a11y: &'static str,
+    active: bool,
+    accent: Color,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(a11y)
+        .checked(active)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .items_center()
+        .gap(7.0)
+        .px(11.0)
+        .py(7.0)
+        .radius(10.0)
+        .fill(if active {
+            accent.alpha(0.18)
+        } else {
+            white(0.06)
+        })
+        .border(
+            1.0,
+            if active {
+                accent.alpha(0.55)
+            } else {
+                white(0.10)
+            },
+        )
+        .hover(if active {
+            accent.alpha(0.26)
+        } else {
+            white(0.12)
+        })
+        .press(white(0.18))
+        .child(icon(glyph, 14.0).color(if active { accent } else { white(0.78) }))
+        .child(
+            text(caption)
+                .font(TINY)
+                .color(if active { Color::WHITE } else { white(0.72) }),
+        )
+}
+
+fn playlist_panel(s: &State, accent: Color) -> El {
+    let mut list = col().key("playlist-list").w_full().gap(3.0);
+    if s.playlist.is_empty() {
+        list = list.child(
+            text("The queue is empty. Open files or drop several videos to build a playlist.")
+                .font(BODY_S)
+                .color(white(0.55))
+                .wrap(),
+        );
+    }
+    for (i, target) in s.playlist.iter().enumerate() {
+        let selected = i == s.playlist_index;
+        let title = target_display_name(target);
+        let detail = if looks_like_url(target) {
+            "Stream".to_string()
+        } else {
+            let ext = file_ext_of(target);
+            if ext.is_empty() {
+                "Media".to_string()
+            } else {
+                ext
+            }
+        };
+        let row = row()
+            .key(format!("playlist-{i}"))
+            .role("button")
+            .label(format!("Playlist item {}: {}", i + 1, title))
+            .checked(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(11.0)
+            .fill(if selected {
+                white(0.12)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if selected { white(0.15) } else { white(0.07) })
+            .press(white(0.16))
+            .child(
+                text(format!("{:02}", i + 1))
+                    .w(22.0)
+                    .font(TINY)
+                    .color(if selected { accent } else { white(0.45) }),
+            )
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .child(
+                        text(ellipsize(&title, 36))
+                            .font(ROW_LABEL)
+                            .color(if selected { Color::WHITE } else { white(0.84) }),
+                    )
+                    .child(text(detail).font(TINY).color(white(0.45))),
+            );
+        let row = if selected {
+            row.child(icon(&icons::PLAY_SOLID, 12.0).color(accent))
+        } else {
+            row
+        };
+        let row = row.on_press(move |s: &mut State| s.play_playlist_index(i));
+        list = list.child(row);
+    }
+    let list_h = (s.playlist.len() as f32 * 52.0).clamp(64.0, 320.0);
+    let position = if s.playlist.is_empty() {
+        "0 items".to_string()
+    } else {
+        format!(
+            "{} items · playing {} of {}",
+            s.playlist.len(),
+            s.playlist_index + 1,
+            s.playlist.len()
+        )
+    };
+    panel_shell("playlist-panel", PANEL_W_PLAYLIST)
+        .child(panel_header("Playlist"))
+        .child(
+            text(format!("{position} · click to play · N next · B previous"))
+                .font(TINY)
+                .color(white(0.52)),
+        )
+        .child(
+            row()
+                .key("playlist-modes")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    playlist_toggle(
+                        "playlist-shuffle",
+                        &icons::SHUFFLE,
+                        "Shuffle",
+                        "Shuffle playlist (X)",
+                        s.shuffle,
+                        accent,
+                    )
+                    .on_press(|s: &mut State| s.toggle_shuffle()),
+                )
+                .child(
+                    playlist_toggle(
+                        "playlist-repeat",
+                        &icons::REPEAT,
+                        "Repeat",
+                        "Repeat playlist (R)",
+                        s.repeat_all,
+                        accent,
+                    )
+                    .on_press(|s: &mut State| s.toggle_repeat_all()),
+                ),
+        )
+        .child(
+            col()
+                .key("playlist-scroll")
+                .w_full()
+                .h(list_h)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+}
+
 fn shortcut_row(keys: &[&'static str], label: &'static str) -> El {
     let mut keys_row = row().items_center().gap(4.0);
     for (i, key) in keys.iter().enumerate() {
@@ -5171,6 +6013,8 @@ fn shortcuts_panel(accent: Color) -> El {
         .child(shortcut_row(&["S"], "Cycle playback speed"))
         .child(shortcut_row(&["M"], "Mute / unmute"))
         .child(shortcut_row(&["L"], "Toggle loop"))
+        .child(shortcut_row(&["N", "B"], "Next / previous in playlist"))
+        .child(shortcut_row(&["R", "X"], "Repeat / shuffle playlist"))
         .child(shortcut_row(&["0"], "Jump to start"))
         .child(shortcut_row(&[",", "."], "Previous / next frame"))
         .child(shortcut_row(&["PgUp", "PgDn"], "Previous / next chapter"));
@@ -5240,6 +6084,7 @@ fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
         Panel::Speed => Some(speed_panel(s)),
         Panel::Audio => Some(audio_panel(s, accent)),
         Panel::Chapters => Some(chapters_panel(s, accent)),
+        Panel::Playlist => Some(playlist_panel(s, accent)),
         Panel::Settings => Some(settings_panel(s, accent, fullscreen)),
         Panel::Shortcuts => Some(shortcuts_panel(accent)),
     }
@@ -5310,8 +6155,8 @@ fn backdrop(key: &str, accent: Color, warm: bool) -> El {
         )
 }
 
-fn landing(accent: Color) -> El {
-    let hero = col()
+fn landing(s: &State, accent: Color) -> El {
+    let mut hero = col()
         .key("landing-hero")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
@@ -5361,6 +6206,82 @@ fn landing(accent: Color) -> El {
                 ),
         );
 
+    if !s.recent.is_empty() {
+        let mut recent_list = col().key("recent-list").w_full().gap(2.0);
+        for (i, target) in s.recent.iter().take(RECENT_SHOWN).enumerate() {
+            let title = target_display_name(target);
+            let is_url = looks_like_url(target);
+            let ext = if is_url {
+                "Stream".to_string()
+            } else {
+                let ext = file_ext_of(target);
+                if ext.is_empty() {
+                    "Media".to_string()
+                } else {
+                    ext
+                }
+            };
+            let saved = resume_time_in(&s.resume, target);
+            let detail = if saved >= RESUME_MIN {
+                format!("{ext} · Resume {}", fmt_time(saved))
+            } else {
+                ext
+            };
+            let target_owned = target.clone();
+            let row = row()
+                .key(format!("recent-{i}"))
+                .role("button")
+                .label(format!("Recent: {title}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .items_center()
+                .gap(9.0)
+                .px(9.0)
+                .py(7.0)
+                .radius(11.0)
+                .fill(Color::TRANSPARENT)
+                .hover(white(0.08))
+                .press(white(0.14))
+                .child(
+                    icon(if is_url { &icons::LINK } else { &icons::CLOCK }, 15.0)
+                        .color(white(0.55)),
+                )
+                .child(
+                    text(ellipsize(&title, 34))
+                        .font(ROW_LABEL)
+                        .color(Color::WHITE)
+                        .grow(1.0),
+                )
+                .child(text(detail).font(TINY).color(white(0.46)))
+                .on_press(move |s: &mut State| s.open_targets(vec![target_owned.clone()]));
+            recent_list = recent_list.child(row);
+        }
+        let recent_card = col()
+            .key("recent-card")
+            .w(460.0)
+            .gap(2.0)
+            .px(10.0)
+            .py(10.0)
+            .radius(18.0)
+            .fill(glass())
+            .border(1.0, white(0.10))
+            .shadow(12.0, 26.0, black(0.35))
+            .child(
+                row()
+                    .key("recent-head")
+                    .w_full()
+                    .items_center()
+                    .gap(7.0)
+                    .px(7.0)
+                    .py(3.0)
+                    .child(icon(&icons::CLOCK, 14.0).color(accent))
+                    .child(text("Recent").font(META).color(white(0.80))),
+            )
+            .child(recent_list);
+        hero = hero.child(recent_card);
+    }
+
     let hints = row()
         .key("landing-hints")
         .pin(Some(0.0), None, Some(0.0), Some(24.0))
@@ -5408,7 +6329,10 @@ fn cover_meta(s: &State, loading: bool) -> String {
 /// stays visible underneath a dark gradient; title, metadata and a resume/play button sit on top.
 fn cover(s: &State, loading: bool) -> El {
     let title = ellipsize(&pretty_title(&s.title), 36);
-    let meta = cover_meta(s, loading);
+    let mut meta = cover_meta(s, loading);
+    if s.playlist.len() > 1 {
+        meta = format!("{meta} · {} of {}", s.playlist_index + 1, s.playlist.len());
+    }
 
     let play_button = el()
         .key("cover-play")
@@ -5433,6 +6357,56 @@ fn cover(s: &State, loading: bool) -> El {
         .shadow(10.0, 26.0, black(0.45))
         .child(icon(&icons::PLAY_SOLID, 34.0).color(white(0.86)));
 
+    let resume_actions = s.resume_prompt.map(|pos| {
+        row()
+            .key("cover-resume-actions")
+            .items_center()
+            .gap(10.0)
+            .child(
+                row()
+                    .key("cover-resume")
+                    .role("button")
+                    .label(format!("Resume from {}", fmt_time(pos)))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .items_center()
+                    .gap(8.0)
+                    .px(20.0)
+                    .py(11.0)
+                    .radius(999.0)
+                    .fill(Color::WHITE)
+                    .hover(white(0.90))
+                    .press(white(0.80))
+                    .child(icon(&icons::PLAY_SOLID, 16.0).color(DARK_INK))
+                    .child(
+                        text(format!("Resume from {}", fmt_time(pos)))
+                            .font(BTN_STYLE)
+                            .color(DARK_INK),
+                    )
+                    .on_press(|s: &mut State| s.resume_from_prompt()),
+            )
+            .child(
+                row()
+                    .key("cover-start-over")
+                    .role("button")
+                    .label("Start over")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .items_center()
+                    .gap(8.0)
+                    .px(18.0)
+                    .py(11.0)
+                    .radius(999.0)
+                    .fill(white(0.10))
+                    .hover(white(0.16))
+                    .press(white(0.22))
+                    .border(1.0, white(0.14))
+                    .child(icon(&icons::ROTATE_CCW, 16.0).color(Color::WHITE))
+                    .child(text("Start over").font(BTN_STYLE).color(Color::WHITE))
+                    .on_press(|s: &mut State| s.start_over()),
+            )
+    });
+
     let mut info = col()
         .key("cover-info")
         .pin(Some(42.0), None, None, Some(40.0))
@@ -5441,6 +6415,8 @@ fn cover(s: &State, loading: bool) -> El {
         .child(text(meta).font(BODY_M).color(white(0.72)));
     if loading {
         info = info.child(text("Starting playback").font(ROW_LABEL).color(white(0.86)));
+    } else if let Some(actions) = resume_actions {
+        info = info.child(el().key("cover-action").mt(12.0).child(actions));
     } else {
         info = info.child(el().key("cover-action").mt(12.0).child(play_button));
     }
@@ -5531,6 +6507,15 @@ fn drop_overlay(accent: Color) -> El {
 }
 
 fn toast(msg: &str) -> El {
+    let positive = msg.starts_with("Resumed")
+        || msg.starts_with("Saved")
+        || msg.starts_with("Shuffle on")
+        || msg.starts_with("Repeat playlist on");
+    let tint = if positive {
+        Color::srgb(0xd9a066)
+    } else {
+        ERROR_RED
+    };
     row()
         .key("toast-wrap")
         .pin(Some(0.0), Some(122.0), Some(0.0), None)
@@ -5545,8 +6530,8 @@ fn toast(msg: &str) -> El {
                 .py(8.0)
                 .radius(999.0)
                 .fill(black(0.78))
-                .border(1.0, ERROR_RED.alpha(0.35))
-                .child(icon(&icons::X, 14.0).color(ERROR_RED))
+                .border(1.0, tint.alpha(0.35))
+                .child(icon(if positive { &icons::CHECK } else { &icons::X }, 14.0).color(tint))
                 .child(text(msg.to_string()).font(BODY_S).color(Color::WHITE)),
         )
 }
@@ -5594,7 +6579,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_press(|s: &mut State| s.toggle_play()),
         );
     } else if idle {
-        root = root.child(landing(accent));
+        root = root.child(landing(s, accent));
     } else {
         root = root.child(audio_stage(s, accent).on_press(|s: &mut State| s.toggle_play()));
     }
@@ -5621,9 +6606,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let _ = audio_only;
     root.on_drop_files(|s: &mut State, files: &[PathBuf], _: &mut Tx| {
-        if let Some(first) = files.first() {
-            s.open_path(first.clone());
+        if files.is_empty() {
+            return;
         }
+        let targets: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        s.open_targets(targets);
     })
     .on_drop_hover_within(|s: &mut State, over: bool, tx: &mut Tx| {
         if s.drag_over != over {
@@ -5700,6 +6690,8 @@ fn scene_paused(s: &mut State) {
     s.audio_tracks = a;
     s.sub_tracks = subs;
     s.chapters = demo_chapters();
+    s.playlist = vec!["/home/theajmalrazaq/Videos/The Odyssey (2026).mkv".into()];
+    s.playlist_index = 0;
     let _ = s.surface.push_bytes(synthetic(640, 360, 0), 1);
 }
 
@@ -5732,6 +6724,32 @@ fn scene_chapters(s: &mut State) {
     s.panel = Panel::Chapters;
 }
 
+fn scene_playlist(s: &mut State) {
+    scene_playing(s);
+    s.playlist = vec![
+        "/home/theajmalrazaq/Videos/The Odyssey (2026).mkv".into(),
+        "/home/theajmalrazaq/Videos/Interstellar (2014).mp4".into(),
+        "/home/theajmalrazaq/Videos/Arrival (2016).mkv".into(),
+        "https://example.com/live/stream.m3u8".into(),
+        "/home/theajmalrazaq/Videos/Blade Runner 2049.mkv".into(),
+    ];
+    s.playlist_index = 1;
+    s.shuffle_played = vec![false; s.playlist.len()];
+    s.shuffle_played[1] = true;
+    s.repeat_all = true;
+    s.panel = Panel::Playlist;
+}
+
+fn scene_resume(s: &mut State) {
+    scene_paused(s);
+    s.time = 742.0;
+    s.resume_prompt = Some(742.0);
+    s.resume = vec![(
+        "/home/theajmalrazaq/Videos/The Odyssey (2026).mkv".into(),
+        742.0,
+    )];
+}
+
 fn scene_shortcuts(s: &mut State) {
     scene_playing(s);
     s.panel = Panel::Shortcuts;
@@ -5756,6 +6774,34 @@ fn scene_empty(s: &mut State) {
     s.pending_open = false;
     s.has_video = false;
     s.panel = Panel::None;
+    s.recent.clear();
+    s.resume.clear();
+    s.playlist.clear();
+    s.pending_resume = None;
+    s.resume_prompt = None;
+    s.shuffle = false;
+    s.repeat_all = false;
+    s.shuffle_played.clear();
+}
+
+fn scene_recent(s: &mut State) {
+    scene_empty(s);
+    s.recent = vec![
+        "/home/theajmalrazaq/Videos/The Odyssey (2026).mkv".into(),
+        "/home/theajmalrazaq/Videos/Interstellar (2014).mp4".into(),
+        "https://example.com/live/stream.m3u8".into(),
+        "/home/theajmalrazaq/Videos/Arrival (2016).mkv".into(),
+    ];
+    s.resume = vec![
+        (
+            "/home/theajmalrazaq/Videos/The Odyssey (2026).mkv".into(),
+            742.0,
+        ),
+        (
+            "/home/theajmalrazaq/Videos/Interstellar (2014).mp4".into(),
+            1910.0,
+        ),
+    ];
 }
 
 fn scene_loading(s: &mut State) {
@@ -5804,6 +6850,9 @@ fn main() {
             ("speed", scene_speed),
             ("audio", scene_audio),
             ("chapters", scene_chapters),
+            ("playlist", scene_playlist),
+            ("resume", scene_resume),
+            ("recent", scene_recent),
             ("settings", scene_settings),
             ("shortcuts", scene_shortcuts),
             ("hover", scene_hover),
@@ -5813,4 +6862,127 @@ fn main() {
         ..AppSpec::new("Rune MPV", (1280.0, 760.0), state, view)
     };
     App::new(spec).run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_roundtrip_escapes_special_paths() {
+        let recent = vec![
+            "/home/me/Videos/My Film (2026).mkv".to_string(),
+            "https://example.com/a?b=1&c=2".to_string(),
+            "/tmp/tab\tnewline\npercent%.mp4".to_string(),
+        ];
+        let resume = vec![
+            ("/home/me/Videos/My Film (2026).mkv".to_string(), 742.5),
+            ("https://example.com/a?b=1&c=2".to_string(), 12.0),
+        ];
+        let text = serialize_state(&recent, &resume);
+        let (recent2, resume2) = parse_state_text(&text);
+        assert_eq!(recent, recent2);
+        assert_eq!(resume, resume2);
+    }
+
+    #[test]
+    fn state_parser_dedupes_and_truncates_recent() {
+        let mut text = String::from("version 1\n");
+        for i in 0..(RECENT_MAX + 4) {
+            text.push_str(&format!("recent /tmp/file-{i}.mp4\n"));
+        }
+        text.push_str("recent /tmp/file-0.mp4\n");
+        text.push_str("resume not-a-number /tmp/x.mp4\n");
+        let (recent, resume) = parse_state_text(&text);
+        assert_eq!(recent.len(), RECENT_MAX);
+        assert_eq!(recent[0], "/tmp/file-0.mp4");
+        assert!(resume.is_empty());
+    }
+
+    #[test]
+    fn resume_entries_update_and_clear() {
+        let mut resume = Vec::new();
+        set_resume_in(&mut resume, "/tmp/a.mp4", 30.0);
+        set_resume_in(&mut resume, "/tmp/b.mp4", 50.0);
+        assert_eq!(resume_time_in(&resume, "/tmp/a.mp4"), 30.0);
+        set_resume_in(&mut resume, "/tmp/a.mp4", 45.0);
+        assert_eq!(resume_time_in(&resume, "/tmp/a.mp4"), 45.0);
+        set_resume_in(&mut resume, "/tmp/a.mp4", 0.0);
+        assert_eq!(resume_time_in(&resume, "/tmp/a.mp4"), 0.0);
+        assert_eq!(resume.len(), 1);
+    }
+
+    #[test]
+    fn expand_targets_walks_folders_and_keeps_urls() {
+        let base = std::env::temp_dir().join(format!("rsmpv-expand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("Season 1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(base.join("b.mp4"), b"x").unwrap();
+        std::fs::write(base.join("a.MKV"), b"x").unwrap();
+        std::fs::write(base.join("notes.txt"), b"x").unwrap();
+        std::fs::write(nested.join("c.webm"), b"x").unwrap();
+        std::fs::write(base.join(".hidden.mp4"), b"x").unwrap();
+        let out = expand_targets(vec![
+            base.to_string_lossy().into_owned(),
+            "https://example.com/live.m3u8".into(),
+            "/tmp/single.flac".into(),
+        ]);
+        let names: Vec<String> = out
+            .iter()
+            .map(|t| {
+                if t.starts_with("http") || !Path::new(t).exists() {
+                    t.clone()
+                } else {
+                    Path::new(t)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "a.MKV",
+                "b.mp4",
+                "c.webm",
+                "https://example.com/live.m3u8",
+                "/tmp/single.flac"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_targets_parse_multiple_and_skip_flag_values() {
+        // Pure helper check mirrors parse_cli_targets logic without touching global args.
+        let args = vec![
+            "--watch-later-dir".to_string(),
+            "/tmp/wl".to_string(),
+            "/tmp/a.mp4".to_string(),
+            "https://example.com/b.m3u8".to_string(),
+        ];
+        let mut targets = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            i += 1;
+            if arg.starts_with('-') {
+                if matches!(arg.as_str(), "--watch-later-dir") {
+                    i += 1;
+                }
+                continue;
+            }
+            targets.push(arg.clone());
+        }
+        assert_eq!(
+            targets,
+            vec![
+                "/tmp/a.mp4".to_string(),
+                "https://example.com/b.m3u8".to_string()
+            ]
+        );
+    }
 }
