@@ -7,10 +7,13 @@ interface and delivers input.
 Video stays on the GPU end to end: libmpv decodes with hardware acceleration (VAAPI on Linux) and
 renders through its **OpenGL render API** into an RGBA8 FBO on a surfaceless EGL context. That
 texture is exported as a **dmabuf** and handed zero-copy to Rune's Vulkan `NativeSurface`, so the
-picture lives inside the Rune window with glass panels, backdrop blur and a cinematic
-chrome-over-video layout. If dmabuf export/import is unavailable, frames are read back once per
-frame; if EGL/OpenGL cannot start, the player falls back to libmpv's software render API. The active
-path is shown in the Settings panel.
+picture lives inside the Rune window with glass panels and a cinematic chrome-over-video layout.
+Each render also exports an EGL native fence (`sync_file`): Rune waits on the GPU side when its
+Vulkan driver supports `VK_KHR_external_semaphore_fd`, while the render thread bounds its GL queue
+to one frame in flight instead of stalling every frame in `glFinish`. If EGL native fences are
+unavailable, it falls back to `glFinish`; if dmabuf export/import is unavailable, frames are read
+back once per frame; if EGL/OpenGL cannot start, the player falls back to libmpv's software render
+API. The active path is shown in the Settings panel.
 
 ## Features
 
@@ -42,8 +45,9 @@ associations) to `~/.local/share/applications/rsmpv.desktop`.
 
 Runtime requirements: `libmpv` (e.g. `libmpv2` / `libmpv.so.2`), a Vulkan-capable GPU driver, and a
 Wayland (or X11) session. For the zero-copy GPU path, Mesa EGL with `EGL_MESA_image_dma_buf_export`
-and a DRM render node (`/dev/dri/renderD128`, needed for direct VAAPI decode/import) are used when
-present; the player still works without them via GPU readback or the software fallback.
+(and ideally `EGL_ANDROID_native_fence_sync` for fence handoff) and a DRM render node
+(`/dev/dri/renderD128`, needed for direct VAAPI decode/import) are used when present; the player
+still works without them via `glFinish`, GPU readback or the software fallback.
 
 ## Build from source
 
@@ -86,7 +90,8 @@ rsmpv video.mp4       # start playing a file
 
 - `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
   Lucide icon set, view tree (top bar, transport/scrub bar, glass panels), and headless preview
-  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`).
+  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`,
+  available in a debug build because release builds omit Rune's dev tooling flags).
 - `packaging/` — desktop entry and app icon.
 - `install.sh` — per-user installer.
 - `.github/workflows/build.yml` — GitHub Actions Linux build, artifact upload and tag releases.
@@ -98,9 +103,21 @@ rsmpv video.mp4       # start playing a file
 - The render context must exist before a file is opened; `state()` waits for the render worker
   handshake before calling `loadfile` so mpv always configures video output.
 - The render worker caches video dimensions and reads the physical window size / fit mode from
-  atomics published by the UI thread, so it does not call back into mpv on every frame. While
-  playing, the UI clock refreshes at 10 Hz and full mpv metadata/track polling happens only once per
-  second (immediately after opening, seeking or other actions).
+  atomics published by the UI thread, so it does not call back into mpv on every frame. Pushed
+  video frames wake Rune's `NativeSurface` and present directly; `poll` only refreshes the overlay
+  UI (clock/scrub bar at 10 Hz, full mpv metadata/tracks at 1 Hz), so the view tree is not rebuilt
+  for every video frame. UI glass panels use translucent fills and subtle shadows rather than
+  backdrop blur, keeping the dark warm-amber look cheap to composite over video.
 - Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path and
-  fallback reasons, `RSMPV_NO_DMABUF=1` forces GPU readback, and `RSMPV_SOFTWARE_RENDER=1` forces
-  the software renderer.
+  fallback reasons, `RSMPV_RENDER_STATS=1` prints push/draw/backpressure/fence counters every two
+  seconds (`fence_ok` exported fences, `finish` `glFinish` fallbacks), `RSMPV_NO_DMABUF=1` forces
+  GPU readback, `RSMPV_NO_FENCE=1` forces the legacy `glFinish` sync path, and
+  `RSMPV_SOFTWARE_RENDER=1` forces the software renderer.
+- Native Wayland subsurface / mpv Vulkan output: Rune's pinned revision exposes `NativeView` for
+  app-owned native views, but on Linux Wayland it hosts a `wl_subsurface` above Rune's canvas only
+  (`NativeView::under_supported()` is `false`) and hides it whenever Rune UI overlaps it, which
+  cannot preserve the current chrome-over-video overlays. mpv 0.42's Wayland VO creates its own
+  toplevel (embedded `--wid` output is not available on Wayland), and libmpv's public render APIs
+  are OpenGL and software rather than a host-Vulkan-surface renderer. A separate mpv window would
+  drop the integrated controls and overlay layout, so the dmabuf → Rune `NativeSurface` path is the
+  integrated zero-copy route used here.

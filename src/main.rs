@@ -18,8 +18,8 @@
 use libmpv2::Mpv;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
 use rune::{
-    col, el, icon, row, text, App, AppSpec, BackdropBlur, Color, Cursor, Cx, Drag, El,
-    FileDialogOptions, Icon, Key, KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker,
+    col, el, icon, row, text, App, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon,
+    Key, KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker,
 };
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
@@ -776,6 +776,14 @@ fn render_loop_sw(
     // already in place it silently falls back to audio-only playback.
     render_mode.store(MODE_SOFTWARE, Ordering::Release);
     signal_ready(ready, Ok(()));
+    if std::env::var_os("RSMPV_RENDER_DEBUG").is_some() {
+        let reason = if std::env::var_os("RSMPV_SOFTWARE_RENDER").is_some() {
+            "requested"
+        } else {
+            "EGL/OpenGL unavailable"
+        };
+        eprintln!("rsmpv: software renderer active ({reason})");
+    }
 
     let mut scratch: Option<AlignedBuf> = None;
     let mut scratch_size = (0u32, 0u32);
@@ -899,9 +907,9 @@ mod gpu {
     use super::*;
     use libc::{c_char, c_int, c_void};
     use rune::native_surface::linux::{self, Dmabuf, DmabufBuffer, DmabufPlane};
-    use rune::native_surface::Orient;
+    use rune::native_surface::{GpuFrame, Orient, ProducerFence};
     use std::ffi::CString;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -917,6 +925,8 @@ mod gpu {
     const EGL_CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
     const EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT: i32 = 0x0001;
     const EGL_GL_TEXTURE_2D_KHR: u32 = 0x30B1;
+    const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3144;
+    const EGL_SUCCESS: i32 = 0x3000;
 
     const GL_TEXTURE_2D: u32 = 0x0DE1;
     const GL_RGBA8: i32 = 0x8058;
@@ -936,7 +946,7 @@ mod gpu {
     /// Number of dmabuf-backed textures cycled through. Rune keeps the displayed direct-imported
     /// frame alive until it is replaced, so a few buffers in rotation avoid overwriting one that
     /// is still being sampled.
-    const DMABUF_SLOTS: usize = 3;
+    const DMABUF_SLOTS: usize = 4;
 
     type EglGetProcAddress = unsafe extern "system" fn(*const c_char) -> *const c_void;
     type EglGetPlatformDisplay =
@@ -964,6 +974,10 @@ mod gpu {
         unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut u64) -> u32;
     type EglExportImage =
         unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i32, *mut i32, *mut i32) -> u32;
+    type EglCreateSyncKhr = unsafe extern "system" fn(*mut c_void, u32, *const i32) -> *mut c_void;
+    type EglDestroySyncKhr = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+    type EglDupNativeFenceFdAndroid = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+    type EglGetError = unsafe extern "system" fn() -> i32;
 
     type GlGen = unsafe extern "system" fn(i32, *mut u32);
     type GlBindTexture = unsafe extern "system" fn(u32, u32);
@@ -976,6 +990,7 @@ mod gpu {
     type GlDeleteFramebuffers = unsafe extern "system" fn(i32, *const u32);
     type GlCheckFramebufferStatus = unsafe extern "system" fn(u32) -> u32;
     type GlFinish = unsafe extern "system" fn();
+    type GlFlush = unsafe extern "system" fn();
     type GlReadPixels = unsafe extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
     type GlPixelStorei = unsafe extern "system" fn(u32, i32);
 
@@ -991,6 +1006,7 @@ mod gpu {
         delete_framebuffers: GlDeleteFramebuffers,
         check_framebuffer_status: GlCheckFramebufferStatus,
         finish: GlFinish,
+        flush: GlFlush,
         read_pixels: GlReadPixels,
         pixel_storei: GlPixelStorei,
     }
@@ -1000,6 +1016,15 @@ mod gpu {
         destroy_image: EglDestroyImage,
         export_query: EglExportQuery,
         export_image: EglExportImage,
+    }
+
+    /// `EGL_ANDROID_native_fence_sync` entry points used to export a sync_file fence after each
+    /// GL render instead of blocking the render thread on `glFinish`.
+    struct FenceFns {
+        create_sync: EglCreateSyncKhr,
+        destroy_sync: EglDestroySyncKhr,
+        dup_fd: EglDupNativeFenceFdAndroid,
+        get_error: EglGetError,
     }
 
     struct ProcAddr {
@@ -1015,6 +1040,7 @@ mod gpu {
         terminate: EglTerminate,
         gl: GlFns,
         export: Option<ExportFns>,
+        fence: Option<FenceFns>,
     }
 
     impl Drop for GlEnv {
@@ -1047,6 +1073,44 @@ mod gpu {
     struct DmabufSlot {
         target: GlTarget,
         buffer: Arc<DmabufBuffer>,
+        /// Set while a pushed frame may still be sampled by Rune; cleared by `on_release`.
+        busy: Arc<AtomicBool>,
+    }
+
+    /// Wakes the render thread when Rune releases a dmabuf slot, instead of polling `busy`.
+    struct SlotReleases {
+        generation: Mutex<u64>,
+        cv: Condvar,
+    }
+
+    impl SlotReleases {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                generation: Mutex::new(0),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn generation(&self) -> u64 {
+            *self.generation.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn notify(&self) {
+            let mut gen = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            *gen = gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+
+        fn wait_until_changed(&self, seen: u64, stop: &AtomicBool) {
+            let mut gen = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+            while *gen == seen && !stop.load(Ordering::Acquire) {
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(gen, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                gen = guard;
+            }
+        }
     }
 
     unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
@@ -1085,6 +1149,7 @@ mod gpu {
             delete_framebuffers: req!("glDeleteFramebuffers"),
             check_framebuffer_status: req!("glCheckFramebufferStatus"),
             finish: req!("glFinish"),
+            flush: req!("glFlush"),
             read_pixels: req!("glReadPixels"),
             pixel_storei: req!("glPixelStorei"),
         })
@@ -1097,6 +1162,17 @@ mod gpu {
                 destroy_image: gpa_fn(gpa, "eglDestroyImageKHR")?,
                 export_query: gpa_fn(gpa, "eglExportDMABUFImageQueryMESA")?,
                 export_image: gpa_fn(gpa, "eglExportDMABUFImageMESA")?,
+            })
+        }
+    }
+
+    fn load_fence(gpa: EglGetProcAddress, get_error: Option<EglGetError>) -> Option<FenceFns> {
+        unsafe {
+            Some(FenceFns {
+                create_sync: gpa_fn(gpa, "eglCreateSyncKHR")?,
+                destroy_sync: gpa_fn(gpa, "eglDestroySyncKHR")?,
+                dup_fd: gpa_fn(gpa, "eglDupNativeFenceFDANDROID")?,
+                get_error: get_error.or_else(|| gpa_fn(gpa, "eglGetError"))?,
             })
         }
     }
@@ -1128,6 +1204,7 @@ mod gpu {
                 let terminate: EglTerminate =
                     load_sym(lib, b"eglTerminate\0").ok_or("missing eglTerminate")?;
                 let get_display: Option<EglGetDisplay> = load_sym(lib, b"eglGetDisplay\0");
+                let get_error: Option<EglGetError> = load_sym(lib, b"eglGetError\0");
 
                 let gpd: Option<EglGetPlatformDisplay> = {
                     let c = CString::new("eglGetPlatformDisplayEXT").unwrap();
@@ -1235,6 +1312,7 @@ mod gpu {
                     }
                 };
                 let export = load_export(get_proc_address);
+                let fence = load_fence(get_proc_address, get_error);
                 Ok(Self {
                     dpy,
                     ctx,
@@ -1244,6 +1322,7 @@ mod gpu {
                     terminate,
                     gl,
                     export,
+                    fence,
                 })
             }
         }
@@ -1362,6 +1441,48 @@ mod gpu {
                 })
             }
         }
+
+        /// Flush the GL command stream and export a Linux `sync_file` fence that signals when
+        /// this frame's rendering finishes. Returns `Ok(None)` when the fence is already
+        /// signaled, so Rune can sample immediately without blocking. On failure the caller
+        /// falls back to `glFinish`.
+        fn export_render_fence(&self) -> Result<Option<OwnedFd>, String> {
+            let Some(fence) = self.fence.as_ref() else {
+                return Err("EGL_ANDROID_native_fence_sync unavailable".into());
+            };
+            unsafe {
+                // Submit queued draw commands without blocking; the exported fence tracks their
+                // completion.
+                (self.gl.flush)();
+                // Clear any stale thread-local EGL error before creating the sync object.
+                let _ = (fence.get_error)();
+                let sync =
+                    (fence.create_sync)(self.dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, ptr::null());
+                if sync.is_null() {
+                    let err = (fence.get_error)();
+                    return Err(format!(
+                        "eglCreateSyncKHR(EGL_SYNC_NATIVE_FENCE_ANDROID) failed ({err:#x})"
+                    ));
+                }
+                let _ = (fence.get_error)();
+                let fd = (fence.dup_fd)(self.dpy, sync);
+                let err = if fd >= 0 {
+                    EGL_SUCCESS
+                } else {
+                    (fence.get_error)()
+                };
+                (fence.destroy_sync)(self.dpy, sync);
+                if fd >= 0 {
+                    Ok(Some(OwnedFd::from_raw_fd(fd)))
+                } else if err == EGL_SUCCESS {
+                    // EGL_NO_NATIVE_FENCE_FD_ANDROID with no error means the fence already
+                    // signaled: the GPU has finished writing this frame.
+                    Ok(None)
+                } else {
+                    Err(format!("eglDupNativeFenceFDANDROID failed ({err:#x})"))
+                }
+            }
+        }
     }
 
     unsafe extern "C" fn mpv_get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
@@ -1372,6 +1493,34 @@ mod gpu {
         // the mpv render context.
         let pa = unsafe { &*(ctx as *const ProcAddr) };
         unsafe { (pa.get_proc_address)(name) as *mut c_void }
+    }
+
+    fn wait_fence_ready(fd: &OwnedFd, timeout_ms: i32) -> Result<(), String> {
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                if pfd.revents & libc::POLLNVAL != 0 {
+                    return Err("invalid fence descriptor".into());
+                }
+                if pfd.revents & libc::POLLERR != 0 {
+                    return Err("render fence signaled with error".into());
+                }
+                return Ok(());
+            }
+            if rc == 0 {
+                return Err("timed out waiting for render fence".into());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("poll render fence: {err}"));
+        }
     }
 
     fn build_dmabuf_slots(
@@ -1431,7 +1580,11 @@ mod gpu {
                     return Err(e);
                 }
             };
-            slots.push(DmabufSlot { target, buffer });
+            slots.push(DmabufSlot {
+                target,
+                buffer,
+                busy: Arc::new(AtomicBool::new(false)),
+            });
         }
         Ok(slots)
     }
@@ -1612,7 +1765,6 @@ mod gpu {
         render_mode.store(MODE_GPU_READBACK, Ordering::Release);
         signal_ready(ready, Ok(()));
 
-        let failed = Arc::new(AtomicBool::new(false));
         let mut formats: Option<Vec<(u32, u64)>> = None;
         let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
         let mut dmabuf_disabled = std::env::var_os("RSMPV_NO_DMABUF").is_some();
@@ -1623,11 +1775,62 @@ mod gpu {
         let mut frame_id: u64 = 0;
         let mut push_seq: u64 = 0;
         let mut format_retry: u32 = 0;
+        let mut fence_available =
+            gl.fence.is_some() && std::env::var_os("RSMPV_NO_FENCE").is_none();
+        let mut fence_warned = false;
+        let mut fence_in_flight: Option<OwnedFd> = None;
+        let mut readback_logged = false;
+        let slot_releases = SlotReleases::new();
+        let stats = std::env::var_os("RSMPV_RENDER_STATS").is_some();
+        let mut stat_t = Instant::now();
+        let mut stat_pushes: u64 = 0;
+        let mut stat_wait = Duration::ZERO;
+        let mut stat_fence_ok: u64 = 0;
+        let mut stat_finish: u64 = 0;
+        let mut stat_draws = surface.counts().0;
+        if debug && !fence_available {
+            eprintln!("rsmpv: EGL native fence export unavailable; using glFinish");
+        }
 
         while !stop.load(Ordering::Acquire) {
             let _ = wake.wait(stop, Duration::from_millis(100));
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            // Bound GL command submission to one frame in flight. Without this, the render
+            // thread can queue frames faster than the GPU drains them, making producer fences
+            // signal hundreds of ms late and starving the compositor of fresh frames. Waiting
+            // here (sleeping in poll, not spinning) keeps presentation low-latency while the
+            // fence handed to Rune lets its Vulkan queue wait on the GPU rather than glFinish.
+            if let Some(fd) = fence_in_flight.take() {
+                if let Err(e) = wait_fence_ready(&fd, 1000) {
+                    fence_available = false;
+                    if debug && !fence_warned {
+                        fence_warned = true;
+                        eprintln!(
+                            "rsmpv: render fence wait failed ({e}); falling back to glFinish"
+                        );
+                    }
+                }
+            }
+
+            if stats && stat_t.elapsed() >= Duration::from_secs(2) {
+                let dt = stat_t.elapsed().as_secs_f64();
+                let draws = surface.counts().0;
+                eprintln!(
+                    "rsmpv: stats push={:.1}/s draw={:.1}/s wait={:.1}ms/s fence_ok={} finish={}",
+                    stat_pushes as f64 / dt,
+                    draws.saturating_sub(stat_draws) as f64 / dt,
+                    stat_wait.as_secs_f64() * 1000.0 / dt,
+                    stat_fence_ok,
+                    stat_finish,
+                );
+                stat_t = Instant::now();
+                stat_pushes = 0;
+                stat_wait = Duration::ZERO;
+                stat_fence_ok = 0;
+                stat_finish = 0;
+                stat_draws = draws;
             }
 
             let flags = unsafe { sys::mpv_render_context_update(rc) };
@@ -1658,22 +1861,7 @@ mod gpu {
                 size = (w, h);
             }
 
-            // A failed dmabuf import reported by Rune (on_read error or a surface error) switches
-            // this stream to GPU readback.
-            if !dmabuf_disabled && failed.load(Ordering::Acquire) {
-                if debug {
-                    eprintln!(
-                        "rsmpv: dmabuf consumer reported error; switching to GPU readback (surface: {:?})",
-                        surface.last_error()
-                    );
-                }
-                dmabuf_disabled = true;
-                dmabuf_active = false;
-                for s in slots.drain(..) {
-                    gl.delete_target(&s.target);
-                }
-                render_mode.store(MODE_GPU_READBACK, Ordering::Release);
-            }
+            // A failed dmabuf import reported by Rune switches this stream to GPU readback.
             if dmabuf_active && surface.last_error().is_some() {
                 if debug {
                     eprintln!(
@@ -1728,35 +1916,100 @@ mod gpu {
             }
 
             if dmabuf_active && !slots.is_empty() {
-                let idx = (push_seq as usize) % slots.len();
+                // Pick a slot Rune has fully released, waiting on the slot-release signal when
+                // all slots are in flight (for example while the window is hidden).
+                let n = slots.len();
+                let start = (push_seq as usize) % n;
+                let mut idx = None;
+                let wait_start = Instant::now();
+                loop {
+                    let gen = slot_releases.generation();
+                    for off in 0..n {
+                        let cand = (start + off) % n;
+                        if !slots[cand].busy.load(Ordering::Acquire) {
+                            idx = Some(cand);
+                            break;
+                        }
+                    }
+                    if idx.is_some() || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    slot_releases.wait_until_changed(gen, stop);
+                }
+                stat_wait += wait_start.elapsed();
+                let Some(idx) = idx else {
+                    continue;
+                };
                 let target = &slots[idx].target;
                 let render_err = render_to_target(rc, target, w, h);
                 if render_err < 0 {
                     continue;
                 }
-                // Make sure the GPU has finished writing before Rune samples the dmabuf.
-                unsafe { (gl.gl.finish)() };
+
+                // Export an EGL native-fence sync_file for this frame so Rune waits on the GPU
+                // (via VK_KHR_external_semaphore_fd when available, otherwise off-thread poll).
+                // Keep a dup'd descriptor to bound our own GL queue before the next render.
+                let fence = if fence_available {
+                    match gl.export_render_fence() {
+                        Ok(fd) => {
+                            stat_fence_ok += 1;
+                            if let Some(f) = fd.as_ref() {
+                                if let Ok(clone) = f.try_clone() {
+                                    fence_in_flight = Some(clone);
+                                }
+                            }
+                            fd.map(ProducerFence::from_sync_file)
+                        }
+                        Err(e) => {
+                            fence_available = false;
+                            if debug && !fence_warned {
+                                fence_warned = true;
+                                eprintln!(
+                                    "rsmpv: native fence export failed ({e}); falling back to glFinish"
+                                );
+                            }
+                            unsafe { (gl.gl.finish)() };
+                            stat_finish += 1;
+                            None
+                        }
+                    }
+                } else {
+                    unsafe { (gl.gl.finish)() };
+                    stat_finish += 1;
+                    None
+                };
                 push_seq = push_seq.wrapping_add(1);
 
-                let failed_flag = Arc::clone(&failed);
+                let busy = Arc::clone(&slots[idx].busy);
+                busy.store(true, Ordering::Release);
                 let buffer = Arc::clone(&slots[idx].buffer);
-                let dmabuf = Dmabuf::new(buffer).on_read(move |result| {
-                    if result.is_err() {
-                        failed_flag.store(true, Ordering::Release);
-                    }
+                let mut dmabuf = Dmabuf::new(buffer);
+                if let Some(fence) = fence {
+                    dmabuf = dmabuf.with_producer_fence(fence);
+                }
+                // `on_release` runs for retired, skipped, dropped and errored frames, so a slot
+                // never stays stuck in flight. Import errors are observed via `surface.last_error`.
+                let releases = Arc::clone(&slot_releases);
+                let frame = GpuFrame::from_dmabuf(dmabuf).on_release(move || {
+                    busy.store(false, Ordering::Release);
+                    releases.notify();
                 });
                 // Rune samples dmabufs bottom-row-first while our flipped GL FBO has the top
                 // row first, so tell Rune to flip vertically while sampling.
-                match surface.push_dmabuf_oriented(dmabuf, frame_id.wrapping_add(1), Orient::FLIP_V)
-                {
+                match surface.push_gpu_frame_oriented(
+                    frame,
+                    frame_id.wrapping_add(1),
+                    Orient::FLIP_V,
+                ) {
                     Ok(()) => {
                         frame_id = frame_id.wrapping_add(1);
+                        stat_pushes += 1;
                         unsafe { sys::mpv_render_context_report_swap(rc) };
                     }
                     Err(e) => {
                         if debug {
                             eprintln!(
-                                "rsmpv: push_dmabuf failed ({e:?}); switching to GPU readback"
+                                "rsmpv: push_gpu_frame failed ({e:?}); switching to GPU readback"
                             );
                         }
                         dmabuf_disabled = true;
@@ -1768,6 +2021,10 @@ mod gpu {
                     }
                 }
             } else {
+                if debug && !readback_logged {
+                    readback_logged = true;
+                    eprintln!("rsmpv: GPU readback active");
+                }
                 if readback_target.is_none() {
                     match gl.create_target(w, h) {
                         Ok(t) => readback_target = Some(t),
@@ -1879,6 +2136,8 @@ struct State {
     render_mode: Arc<AtomicU8>,
     /// When `poll` last did a full mpv property/track refresh.
     last_full_refresh: Instant,
+    /// When `poll` last refreshed fast-changing mpv properties (clock/EOF/buffering).
+    last_fast_refresh: Instant,
 
     // Snapshot of mpv properties, refreshed in `poll`
     idle: bool,
@@ -1992,6 +2251,7 @@ fn state() -> State {
         targets,
         render_mode,
         last_full_refresh: Instant::now(),
+        last_fast_refresh: Instant::now(),
         idle: true,
         paused: false,
         eof: false,
@@ -2035,8 +2295,8 @@ fn state() -> State {
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    s.waker = Some(waker.clone());
-    s.surface.set_waker(waker);
+    s.surface.set_waker(waker.clone());
+    s.waker = Some(waker);
 }
 
 fn read_tracks(mpv: &Mpv) -> Tracks {
@@ -2509,22 +2769,32 @@ fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
     if s.preview {
         return false;
     }
+    // Pushed video frames wake Rune's native surface and trigger a redraw on their own; `poll`
+    // only refreshes the surrounding UI (clock, scrub bar, mpv metadata) at 10 Hz / 1 Hz. It
+    // deliberately returns `false` for video-only updates so Rune can present the new surface
+    // without rebuilding the whole view tree every frame.
     let playing = !s.idle && !s.paused && !s.eof;
     let now = Instant::now();
     let due_full = s.pending_open
         || !playing
         || now.duration_since(s.last_full_refresh) >= Duration::from_millis(1000);
-    let changed = if due_full {
-        let c = s.refresh_full();
+    let due_fast =
+        due_full || now.duration_since(s.last_fast_refresh) >= Duration::from_millis(100);
+    let mut changed = false;
+    if due_full {
+        changed |= s.refresh_full();
         s.last_full_refresh = now;
-        c
-    } else {
-        s.refresh_fast()
-    };
+        s.last_fast_refresh = now;
+    } else if due_fast {
+        changed |= s.refresh_fast();
+        s.last_fast_refresh = now;
+    }
     if playing {
         // Keep the clock/scrub bar moving even for audio-only playback (no video frames).
-        // 10 Hz is plenty for a progress bar and cuts UI rebuilds/mpv reads by 3x.
-        tx.wake_after(Duration::from_millis(100));
+        // Scheduled relative to the last fast refresh so frequent surface-driven polls don't
+        // keep pushing the deadline out.
+        let next = s.last_fast_refresh + Duration::from_millis(100);
+        tx.wake_after(next.saturating_duration_since(Instant::now()));
     }
     changed
 }
@@ -2605,7 +2875,7 @@ fn black(a: f32) -> Color {
 }
 
 fn glass() -> Color {
-    Color::srgb(0x111218).alpha(0.80)
+    Color::srgb(0x111218).alpha(0.88)
 }
 
 /// Warm "ember" accent used for the ambient glows, active toggles and artwork tiles.
@@ -3368,8 +3638,7 @@ fn panel_shell(key: &str, width: f32) -> El {
         .radius(PANEL_RADIUS)
         .fill(glass())
         .border(1.0, white(0.10))
-        .backdrop_blur(BackdropBlur::new(26.0).saturate(1.6).contrast(1.05))
-        .shadow(22.0, 48.0, black(0.55))
+        .shadow(14.0, 30.0, black(0.48))
         .on_press(|_s: &mut State| {})
 }
 
@@ -4021,7 +4290,7 @@ fn landing(accent: Color) -> El {
                 .fill(white(0.06))
                 .border(1.0, white(0.12))
                 .center()
-                .shadow(18.0, 44.0, black(0.45))
+                .shadow(12.0, 28.0, black(0.40))
                 .child(icon(&icons::UPLOAD, 34.0).color(Color::WHITE)),
         )
         .child(
@@ -4119,7 +4388,7 @@ fn audio_stage(_s: &State, accent: Color) -> El {
                     ],
                 )
                 .center()
-                .shadow(24.0, 60.0, black(0.55))
+                .shadow(16.0, 40.0, black(0.50))
                 .border(1.0, white(0.10))
                 .child(icon(&icons::MUSIC, 78.0).color(Color::WHITE)),
         );
