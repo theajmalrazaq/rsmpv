@@ -4,11 +4,30 @@ version = "0.1.0"
 edition = "2021"
 description = "rsmpv — a native desktop video player built with Rust, mpv (libmpv) and Rune UI"
 
+[features]
+# Opt-in for local debug previews/snapshots (`--scene ... --snap ...`).
+dev-tools = ["rune/devtools", "rune/png"]
+
 [dependencies]
-# Rune UI framework (pre-release; pinned to a dev revision)
-rune = { git = "https://github.com/anomalyco/rune", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", features = ["native-file-dialog"] }
+# Rune UI framework (pre-release; pinned to a dev revision).
+# Keep the default feature set off so the release artifact does not carry Rune's web/media/
+# PDF/spellcheck/animation/tooling stacks that rsmpv never uses.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", default-features = false, features = [
+  "full-runtime",
+  "native-surface",
+  "native-file-dialog",
+  "text-full",
+  "embedded-sans",
+  "icons",
+  "retained-paint",
+  "partial-damage",
+  "x11",
+] }
 # mpv engine (libmpv). libmpv2 is the safe client API; -sys gives us the software render API.
 libmpv2 = "7.0.1"
 libmpv2-sys = "4.0.1"
 # Local wall-clock formatting for the "Ends at …" hint.
 libc = "0.2"
+
+[profile.release]
+strip = "symbols"

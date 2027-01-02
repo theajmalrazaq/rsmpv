@@ -61,6 +61,16 @@ cargo build --release
 
 Or run `./install.sh` from the repository root after building.
 
+Release builds disable Rune's default feature set and enable only what the player uses
+(`full-runtime`, `native-surface`, `native-file-dialog`, full text with embedded Inter, icons,
+retained paint/partial damage, and X11 compatibility), and strip the release binary. That drops
+Rune's web/media/PDF/spellcheck/animation/headless tooling stacks from the release artifact. For
+local debug scene snapshots, opt back into Rune's dev tooling explicitly:
+
+```bash
+cargo run --features dev-tools -- --scene playing --snap out.png
+```
+
 ## Usage
 
 ```bash
@@ -90,16 +100,18 @@ rsmpv video.mp4       # start playing a file
 
 - `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
   Lucide icon set, view tree (top bar, transport/scrub bar, glass panels), and headless preview
-  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`,
-  available in a debug build because release builds omit Rune's dev tooling flags).
+  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`).
+  Preview snapshots use Rune's dev tooling and require `--features dev-tools` in a debug build.
 - `packaging/` — desktop entry and app icon.
 - `install.sh` — per-user installer.
 - `.github/workflows/build.yml` — GitHub Actions Linux build, artifact upload and tag releases.
 
 ## Notes
 
-- Rune is pinned to git revision `5829e585e00e5fc57e385350ac45af458e11abe5` with the
-  `native-file-dialog` feature enabled (XDG portal file chooser on Linux).
+- Rune is pinned to git revision `5829e585e00e5fc57e385350ac45af458e11abe5` with default features
+  off; the release build enables `native-file-dialog`, native surfaces, icons/text, retained paint
+  and partial damage only. The `dev-tools` Cargo feature adds Rune's `devtools` tooling for local
+  scene snapshots.
 - The render context must exist before a file is opened; `state()` waits for the render worker
   handshake before calling `loadfile` so mpv always configures video output.
 - The render worker caches video dimensions and reads the physical window size / fit mode from

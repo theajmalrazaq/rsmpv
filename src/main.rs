@@ -946,7 +946,7 @@ mod gpu {
     /// Number of dmabuf-backed textures cycled through. Rune keeps the displayed direct-imported
     /// frame alive until it is replaced, so a few buffers in rotation avoid overwriting one that
     /// is still being sampled.
-    const DMABUF_SLOTS: usize = 4;
+    const DMABUF_SLOTS: usize = 3;
 
     type EglGetProcAddress = unsafe extern "system" fn(*const c_char) -> *const c_void;
     type EglGetPlatformDisplay =
