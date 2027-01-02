@@ -19,7 +19,8 @@ use libmpv2::Mpv;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
 use rune::{
     col, el, icon, row, text, App, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon,
-    Key, KeyEvent, NativeSurface, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, Waker,
+    Key, KeyEvent, NativeSurface, Phase, PointerEvent, ScrollSpec, SurfaceFit, TextStyle, Tx,
+    Waker,
 };
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
@@ -49,6 +50,13 @@ const PANEL_W_SPEED: f32 = 384.0;
 const PANEL_W_AUDIO: f32 = 440.0;
 const PANEL_W_CHAPTERS: f32 = 360.0;
 const PANEL_W_SETTINGS: f32 = 392.0;
+const PANEL_W_SHORTCUTS: f32 = 640.0;
+
+const THUMB_W: u32 = 320;
+const THUMB_H: u32 = 180;
+const HOVER_CARD_W: f32 = 244.0;
+const HOVER_IMAGE_H: f32 = 137.0;
+const HOVER_FOOTER_H: f32 = 46.0;
 const PANEL_RADIUS: f32 = 22.0;
 const PANEL_RIGHT: f32 = 26.0;
 const PANEL_BOTTOM: f32 = 158.0;
@@ -73,7 +81,7 @@ const ERROR_RED: Color = Color {
 };
 
 const DISPLAY: TextStyle = TextStyle::new(29.0, 750.0);
-const SPLASH_TITLE: TextStyle = TextStyle::new(38.0, 780.0);
+const COVER_TITLE: TextStyle = TextStyle::new(44.0, 800.0);
 const HERO_TITLE: TextStyle = TextStyle::new(33.0, 760.0);
 const DROP_TITLE: TextStyle = TextStyle::new(25.0, 720.0);
 const PANEL_TITLE: TextStyle = TextStyle::new(17.5, 700.0);
@@ -99,6 +107,7 @@ enum Panel {
     Audio,
     Chapters,
     Settings,
+    Shortcuts,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -250,11 +259,6 @@ mod icons {
         r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#
     );
     lucide!(
-        ARROW_LEFT,
-        "lucide-arrow-left",
-        r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#
-    );
-    lucide!(
         CAPTIONS,
         "lucide-captions",
         r#"<rect width="18" height="14" x="3" y="5" rx="2" ry="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>"#
@@ -309,6 +313,11 @@ mod icons {
         LOADER,
         "lucide-loader-circle",
         r#"<path d="M21 12a9 9 0 1 1-6.219-8.56"/>"#
+    );
+    lucide!(
+        KEYBOARD,
+        "lucide-keyboard",
+        r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/>"#
     );
 }
 
@@ -465,6 +474,337 @@ impl Drop for RenderWorker {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Hover preview thumbnails
+//
+// A second, headless libmpv instance seeks the current media in the background and renders a
+// small software frame into `thumb_surface`. Requests are debounced and coalesced so moving the
+// pointer along the timeline only seeks to where it rests, never interrupting playback.
+// ---------------------------------------------------------------------------------------------
+
+struct ThumbRequest {
+    target: String,
+    time: f64,
+    generation: u64,
+    stop: bool,
+}
+
+struct ThumbShared {
+    request: Mutex<ThumbRequest>,
+    cv: Condvar,
+}
+
+impl ThumbShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            request: Mutex::new(ThumbRequest {
+                target: String::new(),
+                time: 0.0,
+                generation: 0,
+                stop: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn request(&self, target: &str, time: f64, generation: u64) {
+        let mut req = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        req.target.clear();
+        req.target.push_str(target);
+        req.time = time;
+        req.generation = generation;
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut req = self.request.lock().unwrap_or_else(|e| e.into_inner());
+        req.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.request.lock().unwrap_or_else(|e| e.into_inner()).stop
+    }
+}
+
+struct ThumbWorker {
+    shared: Arc<ThumbShared>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for ThumbWorker {
+    fn drop(&mut self) {
+        self.shared.stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_thumb_worker(
+    surface: NativeSurface,
+    shared: Arc<ThumbShared>,
+    frames: Arc<AtomicU64>,
+) -> ThumbWorker {
+    let worker_shared = Arc::clone(&shared);
+    let join = thread::Builder::new()
+        .name("rune-mpv-thumb".into())
+        .spawn(move || {
+            if let Err(e) = thumb_loop(surface, shared, frames) {
+                eprintln!("rsmpv: thumbnail worker stopped: {e}");
+            }
+        })
+        .ok();
+    ThumbWorker {
+        shared: worker_shared,
+        join,
+    }
+}
+
+fn thumb_loop(
+    surface: NativeSurface,
+    shared: Arc<ThumbShared>,
+    frames: Arc<AtomicU64>,
+) -> Result<(), String> {
+    use libmpv2_sys as sys;
+
+    let mpv = Mpv::with_initializer(|init| {
+        let _ = init.set_option("terminal", "no");
+        let _ = init.set_option("vo", "libmpv");
+        let _ = init.set_option("ao", "null");
+        let _ = init.set_option("aid", "no");
+        let _ = init.set_option("sid", "no");
+        let _ = init.set_option("sub-auto", "no");
+        let _ = init.set_option("mute", "yes");
+        let _ = init.set_option("volume", "0");
+        let _ = init.set_option("input-default-bindings", "no");
+        let _ = init.set_option("input-vo-keyboard", "no");
+        let _ = init.set_option("osc", false);
+        let _ = init.set_option("osd-level", 0i64);
+        let _ = init.set_option("keep-open", "yes");
+        // Thumbnails are small and short-lived; software decoding avoids opening a second VAAPI
+        // device and keeps the worker cheap alongside the main hardware-decoded stream.
+        let _ = init.set_option("hwdec", "no");
+        Ok(())
+    })
+    .map_err(|e| format!("thumbnail mpv: {e}"))?;
+
+    let client = mpv
+        .create_client(Some("rune-mpv-thumb-render"))
+        .map_err(|e| format!("thumbnail render client: {e}"))?;
+    let wake = Wake::new();
+    let mut api = *b"sw\0";
+    let mut params = [
+        render_param(
+            sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+            api.as_mut_ptr() as *mut c_void,
+        ),
+        render_param(0, ptr::null_mut()),
+    ];
+    let mut rc: *mut sys::mpv_render_context = ptr::null_mut();
+    let create_err = unsafe {
+        sys::mpv_render_context_create(&mut rc, client.ctx.as_ptr(), params.as_mut_ptr())
+    };
+    if create_err < 0 || rc.is_null() {
+        return Err(format!(
+            "thumbnail software render context: error {create_err}"
+        ));
+    }
+    unsafe {
+        sys::mpv_render_context_set_update_callback(
+            rc,
+            Some(on_mpv_update),
+            Arc::as_ptr(&wake) as *mut c_void,
+        );
+    }
+
+    let (w, h) = (THUMB_W, THUMB_H);
+    let stride = row_stride(w);
+    let row_bytes = w as usize * 4;
+    let total = row_bytes * h as usize;
+    let padded = stride * h as usize;
+    let debug = std::env::var_os("RSMPV_RENDER_DEBUG").is_some();
+    let scratch = AlignedBuf::new(padded);
+    let mut current_target = String::new();
+    let mut frame_id: u64 = 0;
+    let mut last_generation: u64 = 0;
+    let local_stop = AtomicBool::new(false);
+
+    loop {
+        let request = {
+            let mut req = shared.request.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if req.stop {
+                    break None;
+                }
+                if req.generation != last_generation {
+                    let generation = req.generation;
+                    let (guard, _) = shared
+                        .cv
+                        .wait_timeout(req, Duration::from_millis(55))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.stop {
+                        break None;
+                    }
+                    if guard.generation == generation {
+                        last_generation = generation;
+                        break Some((guard.target.clone(), guard.time, generation));
+                    }
+                    req = guard;
+                    continue;
+                }
+                let (guard, _) = shared
+                    .cv
+                    .wait_timeout(req, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner());
+                req = guard;
+            }
+        };
+        let Some((target, time, generation)) = request else {
+            break;
+        };
+        if target.is_empty() || shared.is_stopped() {
+            continue;
+        }
+        if debug {
+            eprintln!("rsmpv: thumb request target={target} time={time:.2} gen={generation}");
+        }
+
+        if target != current_target {
+            current_target = target.clone();
+            if mpv.command("loadfile", &[&target, "replace"]).is_err() {
+                current_target.clear();
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_millis(4000);
+            loop {
+                if shared.is_stopped() {
+                    break;
+                }
+                let loaded = mpv.get_property::<bool>("file-loaded").unwrap_or(false);
+                let dw = mpv.get_property::<i64>("dwidth").unwrap_or(0);
+                let dh = mpv.get_property::<i64>("dheight").unwrap_or(0);
+                if loaded && dw > 0 && dh > 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+            let _ = mpv.set_property("pause", true);
+            let loaded_dw = mpv.get_property::<i64>("dwidth").unwrap_or(0);
+            if debug {
+                let loaded = mpv.get_property::<bool>("file-loaded").unwrap_or(false);
+                let dh = mpv.get_property::<i64>("dheight").unwrap_or(0);
+                eprintln!(
+                    "rsmpv: thumb loaded file-loaded={loaded} dims={}x{}",
+                    loaded_dw, dh
+                );
+            }
+            if loaded_dw <= 0 {
+                current_target.clear();
+                continue;
+            }
+        }
+
+        let duration = mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        let target_time = if duration.is_finite() && duration > 0.0 {
+            time.clamp(0.0, (duration - 0.05).max(0.0))
+        } else {
+            time.max(0.0)
+        };
+        let time_arg = format!("{target_time:.3}");
+        let seek_err = mpv.command("seek", &[&time_arg, "absolute+exact"]);
+        if debug {
+            let duration = mpv.get_property::<f64>("duration").unwrap_or(-1.0);
+            let pos = mpv.get_property::<f64>("time-pos").unwrap_or(-1.0);
+            let paused = mpv.get_property::<bool>("pause").unwrap_or(false);
+            eprintln!(
+                "rsmpv: thumb seek {target_time:.2} err={seek_err:?} duration={duration:.2} pos={pos:.2} paused={paused}"
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let mut rendered = false;
+        let mut polls = 0u32;
+        loop {
+            polls += 1;
+            if shared.is_stopped() {
+                break;
+            }
+            let superseded = {
+                let req = shared.request.lock().unwrap_or_else(|e| e.into_inner());
+                req.generation != generation
+            };
+            if superseded {
+                break;
+            }
+            let seeking = mpv.get_property::<bool>("seeking").unwrap_or(false);
+            let pos = mpv.get_property::<f64>("time-pos").unwrap_or(-1.0);
+            let near_target =
+                (pos - target_time).abs() <= 0.75 || (target_time <= 0.05 && pos.abs() <= 0.5);
+            let flags = unsafe { sys::mpv_render_context_update(rc) };
+            if debug && (flags != 0 || polls <= 3) {
+                eprintln!(
+                    "rsmpv: thumb poll={polls} flags={flags} seeking={seeking} pos={pos:.2} target={target_time:.2} near={near_target}"
+                );
+            }
+            if flags & (sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) != 0 {
+                let render_err =
+                    unsafe { render_sw_into(rc, w, h, stride, scratch.ptr as *mut c_void) };
+                if debug {
+                    eprintln!("rsmpv: thumb render err={render_err} near={near_target}");
+                }
+                if render_err >= 0 {
+                    if near_target {
+                        let mut out: Vec<u8> = Vec::with_capacity(total);
+                        // SAFETY: the render above initialised every pixel in `scratch`; the
+                        // copy below writes exactly `total` tightly packed bytes into `out`.
+                        unsafe {
+                            out.set_len(total);
+                            for y in 0..h as usize {
+                                ptr::copy_nonoverlapping(
+                                    scratch.ptr.add(y * stride),
+                                    out.as_mut_ptr().add(y * row_bytes),
+                                    row_bytes,
+                                );
+                            }
+                        }
+                        frame_id = frame_id.wrapping_add(1);
+                        let frame = ByteFrame {
+                            width: w,
+                            height: h,
+                            format: Format::Bgrx,
+                            color: ColorInfo::default(),
+                            planes: [out, Vec::new()],
+                        };
+                        if surface.push_bytes(frame, frame_id).is_ok() {
+                            frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                        rendered = true;
+                    }
+                    unsafe { sys::mpv_render_context_report_swap(rc) };
+                }
+            }
+            if rendered && !seeking && near_target {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = wake.wait(&local_stop, Duration::from_millis(12));
+        }
+    }
+
+    unsafe {
+        sys::mpv_render_context_set_update_callback(rc, None, ptr::null_mut());
+        sys::mpv_render_context_free(rc);
+    }
+    drop(client);
+    Ok(())
+}
+
 fn err_slot(msg: &Arc<Mutex<Option<String>>>, text: String) {
     let mut slot = msg.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
@@ -501,6 +841,8 @@ struct RenderTargets {
     fit: AtomicU8,
     /// Current video display dimensions packed as `w << 32 | h`; 0 until a video is configured.
     source: AtomicU64,
+    /// Count of frames successfully published to the native surface.
+    frames: AtomicU64,
 }
 
 impl RenderTargets {
@@ -509,7 +851,16 @@ impl RenderTargets {
             display: AtomicU64::new(0),
             fit: AtomicU8::new(0),
             source: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
         })
+    }
+
+    fn note_frame(&self) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn has_frame(&self) -> bool {
+        self.frames.load(Ordering::Relaxed) > 0
     }
 
     fn pack(w: u32, h: u32) -> u64 {
@@ -904,7 +1255,12 @@ fn render_loop_sw(
         };
         // If the surface is gone or rejects the frame, the recycler returns the buffer to the pool.
         let recycler: Arc<dyn PlaneRecycler> = pool.clone();
-        let _ = surface.push_bytes_with_recycler(frame, frame_id, recycler);
+        if surface
+            .push_bytes_with_recycler(frame, frame_id, recycler)
+            .is_ok()
+        {
+            targets.note_frame();
+        }
         unsafe { sys::mpv_render_context_report_swap(rc) };
     }
 
@@ -2022,6 +2378,7 @@ mod gpu {
                     Ok(()) => {
                         frame_id = frame_id.wrapping_add(1);
                         stat_pushes += 1;
+                        targets.note_frame();
                         unsafe { sys::mpv_render_context_report_swap(rc) };
                     }
                     Err(e) => {
@@ -2068,7 +2425,12 @@ mod gpu {
                     planes: [buf, Vec::new()],
                 };
                 let recycler: Arc<dyn PlaneRecycler> = pool.clone();
-                let _ = surface.push_bytes_with_recycler(frame, frame_id, recycler);
+                if surface
+                    .push_bytes_with_recycler(frame, frame_id, recycler)
+                    .is_ok()
+                {
+                    targets.note_frame();
+                }
                 unsafe { sys::mpv_render_context_report_swap(rc) };
             }
         }
@@ -2144,6 +2506,11 @@ struct State {
     surface: NativeSurface,
     _render: Option<RenderWorker>,
     _events: Option<EventWatcher>,
+    thumb_surface: NativeSurface,
+    thumb_shared: Arc<ThumbShared>,
+    thumb_frames: Arc<AtomicU64>,
+    _thumb: Option<ThumbWorker>,
+    current_target: String,
     errors: Arc<Mutex<Option<String>>>,
     waker: Option<Waker>,
     /// Shared render resolution preset: 0 = Native (display resolution), 1 = 1080p, 2 = 720p, 3 = 480p.
@@ -2172,6 +2539,7 @@ struct State {
     video_w: i64,
     video_h: i64,
     title: String,
+    year: String,
     video_track: bool,
     tracks_loaded: bool,
     audio_tracks: Vec<Track>,
@@ -2185,7 +2553,12 @@ struct State {
     fit_mode: u8,
     quality: u8,
     scrub_target: Option<f64>,
+    scrub_x: f32,
+    scrub_y: f32,
     scrub_w: f32,
+    hover_time: Option<f64>,
+    hover_x: f32,
+    thumb_generation: u64,
     drag_over: bool,
     pending_open: bool,
     status_msg: Option<String>,
@@ -2242,6 +2615,14 @@ fn state() -> State {
 
     let mpv = Arc::new(mpv);
     let surface = NativeSurface::new();
+    let thumb_surface = NativeSurface::new();
+    let thumb_shared = ThumbShared::new();
+    let thumb_frames = Arc::new(AtomicU64::new(0));
+    let thumb = spawn_thumb_worker(
+        thumb_surface.clone(),
+        Arc::clone(&thumb_shared),
+        Arc::clone(&thumb_frames),
+    );
     let errors = Arc::new(Mutex::new(None));
     let budget = Arc::new(AtomicU8::new(0));
     let targets = RenderTargets::new();
@@ -2264,6 +2645,11 @@ fn state() -> State {
         surface,
         _render: Some(render),
         _events: Some(events),
+        thumb_surface,
+        thumb_shared,
+        thumb_frames,
+        _thumb: Some(thumb),
+        current_target: String::new(),
         errors,
         waker: None,
         budget,
@@ -2285,6 +2671,7 @@ fn state() -> State {
         video_w: 0,
         video_h: 0,
         title: "Nothing playing".into(),
+        year: String::new(),
         video_track: false,
         tracks_loaded: false,
         audio_tracks: Vec::new(),
@@ -2296,7 +2683,12 @@ fn state() -> State {
         fit_mode: 0,
         quality: 0,
         scrub_target: None,
+        scrub_x: 0.0,
+        scrub_y: 0.0,
         scrub_w: 720.0,
+        hover_time: None,
+        hover_x: 0.0,
+        thumb_generation: 0,
         drag_over: false,
         pending_open: false,
         status_msg: None,
@@ -2316,6 +2708,7 @@ fn state() -> State {
 
 fn setup(s: &mut State, waker: Waker) {
     s.surface.set_waker(waker.clone());
+    s.thumb_surface.set_waker(waker.clone());
     s.waker = Some(waker);
 }
 
@@ -2403,6 +2796,29 @@ fn read_chapters(mpv: &Mpv) -> Vec<Chapter> {
     out
 }
 
+/// Best-effort release year from mpv metadata (`date`, `year`, `creation_time`).
+fn read_media_year(mpv: &Mpv) -> String {
+    for key in [
+        "metadata/by-key/date",
+        "metadata/by-key/year",
+        "metadata/by-key/creation_time",
+    ] {
+        let Ok(value) = mpv.get_property::<String>(key) else {
+            continue;
+        };
+        for token in value.split(|c: char| !c.is_ascii_digit()) {
+            if token.len() == 4 {
+                if let Ok(year) = token.parse::<u32>() {
+                    if (1900..=2099).contains(&year) {
+                        return year.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 impl State {
     fn open_path(&mut self, path: PathBuf) {
         let target = path.to_string_lossy().into_owned();
@@ -2431,6 +2847,13 @@ impl State {
             Ok(()) => {
                 self.status_msg = None;
                 self.scrub_target = None;
+                self.hover_time = None;
+                self.hover_x = 0.0;
+                self.current_target = target.clone();
+                self.thumb_generation = self.thumb_generation.wrapping_add(1);
+                self.thumb_shared.request("", 0.0, self.thumb_generation);
+                self.thumb_surface.clear();
+                self.thumb_frames.store(0, Ordering::Relaxed);
                 self.pending_open = true;
                 self.eof = false;
                 self.idle = false;
@@ -2486,6 +2909,22 @@ impl State {
         self.seek(target, false);
         self.time = target;
         self.eof = false;
+    }
+
+    fn request_thumb(&mut self, time: f64) {
+        if self.preview || !self.has_video || self.current_target.is_empty() || self.duration <= 0.0
+        {
+            return;
+        }
+        let time = time.clamp(0.0, self.duration.max(0.0));
+        self.thumb_generation = self.thumb_generation.wrapping_add(1);
+        self.thumb_shared
+            .request(&self.current_target, time, self.thumb_generation);
+    }
+
+    fn clear_hover_preview(&mut self) {
+        self.hover_time = None;
+        self.hover_x = 0.0;
     }
 
     fn save_screenshot(&mut self) {
@@ -2554,6 +2993,9 @@ impl State {
         let next_paused = !self.paused;
         let _ = self.mpv.set_property("pause", next_paused);
         self.paused = next_paused;
+        if next_paused {
+            self.clear_hover_preview();
+        }
     }
 
     fn set_volume(&mut self, v: f64) {
@@ -2859,6 +3301,12 @@ impl State {
             "Untitled".to_string()
         };
         changed |= set_if_changed(&mut self.title, title);
+        let year = if idle {
+            String::new()
+        } else {
+            read_media_year(&self.mpv)
+        };
+        changed |= set_if_changed(&mut self.year, year);
 
         if idle {
             self.pending_open = false;
@@ -2972,6 +3420,9 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t == ">" || t == "]" => s.step_speed(1),
         Key::Text(t) if t.eq_ignore_ascii_case("c") => {
             s.panel = toggle_panel(s.panel, Panel::Audio);
+        }
+        Key::Text(t) if t == "?" => {
+            s.panel = toggle_panel(s.panel, Panel::Shortcuts);
         }
         Key::Text(t) if t == "0" => {
             s.seek(0.0, false);
@@ -3254,22 +3705,6 @@ fn open_subtitle_dialog(tx: &mut Tx) {
 // Reusable UI pieces
 // ---------------------------------------------------------------------------------------------
 
-fn glass_circle(key: &str, glyph: &'static Icon, icon_size: f32, a11y: impl Into<String>) -> El {
-    el().key(key)
-        .role("button")
-        .label(a11y)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .size(42.0, 42.0)
-        .center()
-        .radius(21.0)
-        .fill(black(0.38))
-        .hover(white(0.16))
-        .press(white(0.24))
-        .border(1.0, white(0.12))
-        .child(icon(glyph, icon_size).color(Color::WHITE))
-}
-
 /// 42-point circular icon button. Open panels use a solid white circle with a dark glyph, just
 /// like the reference player; toggles such as Loop use a tinted accent state.
 fn icon_button(
@@ -3380,7 +3815,7 @@ fn hint_pair(key: &'static str, label: &'static str) -> El {
 // Top & bottom chrome
 // ---------------------------------------------------------------------------------------------
 
-fn top_bar(s: &State) -> El {
+fn top_bar(s: &State, accent: Color) -> El {
     let idle = s.idle && !s.pending_open;
     let title = if idle {
         "Rune MPV".to_string()
@@ -3429,6 +3864,18 @@ fn top_bar(s: &State) -> El {
                 .child(text(state_label).font(META).color(white(0.62)))
                 .child(text(title).font(DISPLAY).color(Color::WHITE)),
         )
+        .child(
+            icon_button(
+                "shortcuts",
+                &icons::KEYBOARD,
+                "Keyboard shortcuts (?)",
+                s.panel == Panel::Shortcuts,
+                false,
+                21.0,
+                accent,
+            )
+            .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Shortcuts)),
+        )
 }
 
 fn scrub_bar(s: &State, _accent: Color) -> El {
@@ -3467,9 +3914,41 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
         .a11y_value(a11y)
         .grow(1.0)
         .h(SCRUB_H)
-        .on_layout(|s: &mut State, [_, _, width, _]| {
-            if (s.scrub_w - width).abs() > 0.5 {
+        .on_layout(|s: &mut State, [x, y, width, _]| {
+            if (s.scrub_x - x).abs() > 0.5
+                || (s.scrub_y - y).abs() > 0.5
+                || (s.scrub_w - width).abs() > 0.5
+            {
+                s.scrub_x = x;
+                s.scrub_y = y;
                 s.scrub_w = width;
+            }
+        })
+        .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
+            if !inside && s.hover_time.is_some() {
+                s.clear_hover_preview();
+                tx.instant();
+            }
+        })
+        .on_pointer_move_local(|s: &mut State, p: PointerEvent, tx: &mut Tx| {
+            if s.duration <= 0.0 || s.idle {
+                return;
+            }
+            let w = p.w.max(KNOB * 2.0);
+            let travel = w - KNOB;
+            let frac = ((p.x - KNOB * 0.5) / travel).clamp(0.0, 1.0) as f64;
+            let time = frac * s.duration;
+            let old_time = s.hover_time;
+            let old_x = s.hover_x;
+            let moved = (old_x - p.x).abs() > 0.25;
+            let time_changed = old_time.is_none_or(|old| (old - time).abs() > 0.02);
+            if moved || time_changed {
+                s.hover_time = Some(time);
+                s.hover_x = p.x.clamp(0.0, w);
+                if old_time.is_none_or(|old| (old - time).abs() > 0.08) {
+                    s.request_thumb(time);
+                }
+                tx.instant();
             }
         })
         .on_step(move |s: &mut State, steps: i32, _| {
@@ -3498,16 +3977,23 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
                 Phase::Down => {
                     d.data = s.time as f32;
                     s.scrub_target = Some(target);
+                    s.hover_time = Some(target);
+                    s.hover_x = d.x.clamp(0.0, w);
+                    s.request_thumb(target);
                     s.seek(target, true);
                     tx.instant();
                 }
                 Phase::Move => {
                     s.scrub_target = Some(target);
+                    s.hover_time = Some(target);
+                    s.hover_x = d.x.clamp(0.0, w);
+                    s.request_thumb(target);
                     s.seek(target, true);
                     tx.instant();
                 }
                 Phase::Up => {
                     s.scrub_target = None;
+                    s.clear_hover_preview();
                     let final_time = if d.cancelled() {
                         f64::from(d.data)
                     } else {
@@ -3630,6 +4116,80 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
                 .font(TIME_STYLE)
                 .color(white(0.8)),
         )
+}
+
+/// Floating timeline preview card: a small frame rendered by the background mpv instance,
+/// with the chapter title and timestamp for the hovered position.
+fn hover_preview(s: &State, vw: f32) -> Option<El> {
+    let hover = s.hover_time?;
+    let duration = if s.duration.is_finite() && s.duration > 0.0 {
+        s.duration
+    } else {
+        0.0
+    };
+    let time = hover.clamp(0.0, duration.max(0.0));
+    let card_h = HOVER_IMAGE_H + HOVER_FOOTER_H;
+    let cursor_x = s.scrub_x + s.hover_x;
+    let max_x = (vw - HOVER_CARD_W - 12.0).max(12.0);
+    let x = (cursor_x - HOVER_CARD_W * 0.5).clamp(12.0, max_x);
+    let y = (s.scrub_y - card_h - 12.0).max(12.0);
+
+    let chapter_idx = chapter_index_at(&s.chapters, time);
+    let chapter = chapter_idx.and_then(|i| s.chapters.get(i));
+    let title = chapter
+        .map(|ch| ch.title.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| pretty_title(&s.title));
+    let subtitle = match chapter_idx {
+        Some(i) => format!("Chapter {} · {}", i + 1, fmt_time(time)),
+        None => format!("Preview · {}", fmt_time(time)),
+    };
+
+    let ready = s.thumb_frames.load(Ordering::Relaxed) > 0;
+    let mut image = el()
+        .key("hover-thumb")
+        .w_full()
+        .h(HOVER_IMAGE_H)
+        .corners([15.0, 15.0, 0.0, 0.0])
+        .fill(Color::srgb(0x08090d));
+    if ready {
+        image = image.native_surface(&s.thumb_surface, SurfaceFit::Fill);
+    } else {
+        image = image.center().child(
+            col()
+                .items_center()
+                .gap(6.0)
+                .child(icon(&icons::LOADER, 20.0).color(white(0.55)))
+                .child(text("Loading preview…").font(TINY).color(white(0.5))),
+        );
+    }
+
+    let footer = col()
+        .key("hover-info")
+        .w_full()
+        .h(HOVER_FOOTER_H)
+        .px(12.0)
+        .justify_center()
+        .gap(1.0)
+        .child(
+            text(ellipsize(&title, 30))
+                .font(ROW_LABEL)
+                .color(Color::WHITE),
+        )
+        .child(text(subtitle).font(TINY).color(white(0.55)));
+
+    Some(
+        col()
+            .key("hover-preview")
+            .absolute(x, y)
+            .w(HOVER_CARD_W)
+            .radius(16.0)
+            .fill(glass())
+            .border(1.0, white(0.14))
+            .shadow(16.0, 34.0, black(0.55))
+            .child(image)
+            .child(footer),
+    )
 }
 
 fn volume_slider(s: &State) -> El {
@@ -4042,18 +4602,6 @@ fn speed_panel(s: &State) -> El {
                 .child(text(caption).font(BODY_S).color(white(0.6))),
         )
         .child(seg)
-        .child(
-            row()
-                .w_full()
-                .justify_center()
-                .items_center()
-                .gap(6.0)
-                .child(text("Use").font(HINT).color(white(0.55)))
-                .child(keycap("<"))
-                .child(text("and").font(HINT).color(white(0.55)))
-                .child(keycap(">"))
-                .child(text("to adjust speed.").font(HINT).color(white(0.55))),
-        )
 }
 
 fn toggle_switch(on: bool, accent: Color) -> El {
@@ -4593,6 +5141,99 @@ fn chapters_panel(s: &State, accent: Color) -> El {
         )
 }
 
+fn shortcut_row(keys: &[&'static str], label: &'static str) -> El {
+    let mut keys_row = row().items_center().gap(4.0);
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            keys_row = keys_row.child(text("/").font(TINY).color(white(0.28)));
+        }
+        keys_row = keys_row.child(keycap(key));
+    }
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .py(3.0)
+        .child(keys_row.w(112.0))
+        .child(text(label).font(BODY_S).color(white(0.80)).grow(1.0))
+}
+
+fn shortcuts_panel(accent: Color) -> El {
+    let left = col()
+        .key("shortcuts-playback")
+        .grow(1.0)
+        .gap(2.0)
+        .child(section_label(&icons::PLAY_SOLID, "Playback"))
+        .child(shortcut_row(&["Space"], "Play / pause"))
+        .child(shortcut_row(&["←", "→"], "Seek ∓10 seconds"))
+        .child(shortcut_row(&["↑", "↓"], "Volume ±5%"))
+        .child(shortcut_row(&["<", ">"], "Speed down / up"))
+        .child(shortcut_row(&["S"], "Cycle playback speed"))
+        .child(shortcut_row(&["M"], "Mute / unmute"))
+        .child(shortcut_row(&["L"], "Toggle loop"))
+        .child(shortcut_row(&["0"], "Jump to start"))
+        .child(shortcut_row(&[",", "."], "Previous / next frame"))
+        .child(shortcut_row(&["PgUp", "PgDn"], "Previous / next chapter"));
+
+    let right = col()
+        .key("shortcuts-media")
+        .grow(1.0)
+        .gap(2.0)
+        .child(section_label(&icons::KEYBOARD, "Interface & media"))
+        .child(shortcut_row(&["C"], "Audio & subtitles"))
+        .child(shortcut_row(&["F"], "Toggle fullscreen"))
+        .child(shortcut_row(&["?"], "Keyboard shortcuts"))
+        .child(shortcut_row(&["Esc"], "Close panel / fullscreen"))
+        .child(shortcut_row(&["O", "Ctrl+O"], "Open media file"))
+        .child(shortcut_row(&["U", "Ctrl+U"], "Paste streaming link"))
+        .child(shortcut_row(&["P", "Ctrl+P"], "Save screenshot"))
+        .child(
+            col()
+                .key("shortcuts-tip")
+                .w_full()
+                .gap(4.0)
+                .mt(8.0)
+                .padding(10.0)
+                .radius(12.0)
+                .fill(accent.alpha(0.10))
+                .border(1.0, accent.alpha(0.22))
+                .child(
+                    text("Hover the timeline")
+                        .font(ROW_LABEL)
+                        .color(Color::WHITE),
+                )
+                .child(
+                    text("Preview frames and chapter titles appear above the scrub bar.")
+                        .font(TINY)
+                        .color(white(0.62))
+                        .wrap(),
+                ),
+        );
+
+    panel_shell("shortcuts-panel", PANEL_W_SHORTCUTS)
+        .child(panel_header("Keyboard shortcuts"))
+        .child(
+            text("Press ? anytime to toggle this panel · Esc to close")
+                .font(TINY)
+                .color(white(0.52)),
+        )
+        .child(
+            el().key("shortcuts-divider")
+                .w_full()
+                .h(1.0)
+                .fill(white(0.08)),
+        )
+        .child(
+            row()
+                .key("shortcuts-cols")
+                .w_full()
+                .items_start()
+                .gap(22.0)
+                .child(left)
+                .child(right),
+        )
+}
+
 fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
     match s.panel {
         Panel::None => None,
@@ -4600,6 +5241,7 @@ fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
         Panel::Audio => Some(audio_panel(s, accent)),
         Panel::Chapters => Some(chapters_panel(s, accent)),
         Panel::Settings => Some(settings_panel(s, accent, fullscreen)),
+        Panel::Shortcuts => Some(shortcuts_panel(accent)),
     }
 }
 
@@ -4738,41 +5380,115 @@ fn landing(accent: Color) -> El {
         .child(hints)
 }
 
-/// Cinematic "Starting playback" cover screen shown while a video file is still opening.
-fn splash(s: &State) -> El {
-    let title = ellipsize(&pretty_title(&s.title), 36);
+fn cover_meta(s: &State, loading: bool) -> String {
+    if !s.year.is_empty() {
+        return s.year.clone();
+    }
     let ext = file_ext_of(&s.title);
-    let meta = if ext.is_empty() {
-        "Local media".to_string()
-    } else {
+    if loading {
+        return if ext.is_empty() {
+            "Local media".to_string()
+        } else {
+            format!("{ext} · Local media")
+        };
+    }
+    let res = source_resolution(s.video_w, s.video_h);
+    if res != "—" && !ext.is_empty() {
+        format!("{res} · {ext}")
+    } else if res != "—" {
+        res
+    } else if !ext.is_empty() {
         format!("{ext} · Local media")
-    };
-    let bars = row()
-        .key("splash-bars")
-        .items_center()
-        .gap(5.0)
-        .pt(8.0)
-        .pb(2.0)
-        .child(el().size(26.0, 2.5).radius(2.0).fill(white(0.35)))
-        .child(el().size(28.0, 2.5).radius(2.0).fill(white(0.60)))
-        .child(el().size(30.0, 2.5).radius(2.0).fill(white(0.88)));
+    } else {
+        "Local media".to_string()
+    }
+}
 
-    let info = col()
-        .key("splash-info")
+/// Full-window cinematic cover over the paused frame or loading thumbnail. The frame/thumbnail
+/// stays visible underneath a dark gradient; title, metadata and a resume/play button sit on top.
+fn cover(s: &State, loading: bool) -> El {
+    let title = ellipsize(&pretty_title(&s.title), 36);
+    let meta = cover_meta(s, loading);
+
+    let play_button = el()
+        .key("cover-play")
+        .role("button")
+        .label("Resume playback")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(72.0, 72.0)
+        .center()
+        .radius(36.0)
+        .fill(Color::WHITE)
+        .hover(white(0.90))
+        .press(white(0.80))
+        .shadow(10.0, 26.0, black(0.45))
+        .child(icon(&icons::PLAY_SOLID, 28.0).color(DARK_INK))
+        .on_press(|s: &mut State| s.toggle_play());
+
+    let loading_button = el()
+        .key("cover-play")
+        .role("status")
+        .label("Starting playback")
+        .size(88.0, 88.0)
+        .center()
+        .radius(44.0)
+        .fill(black(0.38))
+        .border(1.0, white(0.16))
+        .shadow(10.0, 26.0, black(0.45))
+        .child(icon(&icons::PLAY_SOLID, 34.0).color(white(0.86)));
+
+    let mut info = col()
+        .key("cover-info")
         .pin(Some(42.0), None, None, Some(40.0))
         .gap(4.0)
-        .child(text(title).font(SPLASH_TITLE).color(Color::WHITE))
-        .child(text(meta).font(BODY_M).color(white(0.72)))
-        .child(bars)
-        .child(text("Starting playback").font(ROW_LABEL).color(white(0.86)));
+        .child(text(title).font(COVER_TITLE).color(Color::WHITE))
+        .child(text(meta).font(BODY_M).color(white(0.72)));
+    if loading {
+        info = info.child(text("Starting playback").font(ROW_LABEL).color(white(0.86)));
+    } else {
+        info = info.child(el().key("cover-action").mt(14.0).child(play_button));
+    }
 
-    let back = glass_circle("splash-back", &icons::ARROW_LEFT, 19.0, "Open a media file")
-        .pin(Some(26.0), Some(22.0), None, None)
-        .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx));
+    let scrim = el()
+        .key("cover-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::TRANSPARENT)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0.0, black(0.22)),
+                (0.32, black(0.30)),
+                (0.58, black(0.66)),
+                (0.82, black(0.93)),
+                (1.0, black(0.98)),
+            ],
+        )
+        .child(
+            el().key("cover-warm")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(Color::TRANSPARENT)
+                .radial_gradient(
+                    [0.18, 0.86],
+                    760.0,
+                    [
+                        (0.0, Color::srgb(0xc7773a).alpha(0.14)),
+                        (0.55, Color::srgb(0xc7773a).alpha(0.05)),
+                        (1.0, Color::srgb(0xc7773a).alpha(0.0)),
+                    ],
+                ),
+        );
 
-    backdrop("splash-bg", Color::srgb(0x7f8cff), true)
-        .child(back)
-        .child(info)
+    if loading {
+        let button_center = el()
+            .key("cover-center")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .child(loading_button);
+        scrim.child(info).child(button_center)
+    } else {
+        scrim.child(info)
+    }
 }
 
 fn audio_stage(_s: &State, accent: Color) -> El {
@@ -4858,10 +5574,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let idle = s.idle && !s.pending_open;
     let loading = !idle && !s.has_video && s.pending_open;
     let audio_only = !idle && !s.has_video && !s.pending_open;
+    let paused_cover = s.has_video && s.paused && !s.eof && s.panel == Panel::None;
+    let cover_mode = loading || paused_cover;
 
     let mut root = el().key("root").w_full().h_full().fill(APP_BG);
 
-    if s.has_video {
+    if cover_mode {
+        root = root.child(backdrop("cover-bg", accent, true));
+        if s.has_video || (loading && s.targets.has_frame()) {
+            root = root.child(
+                el().key("video")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(Color::BLACK)
+                    .native_surface(&s.surface, fit_of(s.fit_mode)),
+            );
+        }
+        root = root.child(cover(s, loading));
+    } else if s.has_video {
         root = root.child(
             el().key("video")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -4871,17 +5600,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else if idle {
         root = root.child(landing(accent));
-    } else if loading {
-        root = root.child(splash(s));
     } else {
         root = root.child(audio_stage(s, accent).on_press(|s: &mut State| s.toggle_play()));
     }
 
-    if idle || loading {
-        // Landing and splash screens carry their own chrome.
+    if idle || cover_mode {
+        // Landing and cover screens carry their own chrome.
     } else {
-        root = root.child(top_bar(s));
+        root = root.child(top_bar(s, accent));
         root = root.child(bottom_bar(s, accent, fullscreen));
+        if let Some(hover) = hover_preview(s, vw) {
+            root = root.child(hover);
+        }
         if let Some(p) = panel(s, accent, fullscreen) {
             root = root.child(p);
         }
@@ -4970,6 +5700,7 @@ fn scene_paused(s: &mut State) {
     s.sub_scale = 1.0;
     s.panel = Panel::None;
     s.title = "The Odyssey".into();
+    s.year = "2026".into();
     let (a, subs) = demo_tracks();
     s.audio_tracks = a;
     s.sub_tracks = subs;
@@ -5006,6 +5737,24 @@ fn scene_chapters(s: &mut State) {
     s.panel = Panel::Chapters;
 }
 
+fn scene_shortcuts(s: &mut State) {
+    scene_playing(s);
+    s.panel = Panel::Shortcuts;
+}
+
+fn scene_hover(s: &mut State) {
+    use rune::native_surface::synthetic;
+    scene_playing(s);
+    s.hover_time = Some(1710.0);
+    s.hover_x = 480.0;
+    s.scrub_x = 98.0;
+    s.scrub_y = 672.0;
+    let _ = s
+        .thumb_surface
+        .push_bytes(synthetic(THUMB_W, THUMB_H, 1), 1);
+    s.thumb_frames.store(1, Ordering::Relaxed);
+}
+
 fn scene_empty(s: &mut State) {
     s.preview = true;
     s.idle = true;
@@ -5024,6 +5773,7 @@ fn scene_loading(s: &mut State) {
     s.time = 0.0;
     s.duration = 0.0;
     s.title = "The Odyssey.mkv".into();
+    s.year = "2026".into();
 }
 
 fn scene_audioonly(s: &mut State) {
@@ -5060,6 +5810,8 @@ fn main() {
             ("audio", scene_audio),
             ("chapters", scene_chapters),
             ("settings", scene_settings),
+            ("shortcuts", scene_shortcuts),
+            ("hover", scene_hover),
             ("loading", scene_loading),
             ("audioonly", scene_audioonly),
         ],
