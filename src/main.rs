@@ -25,10 +25,10 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------------------------
 // Constants, palette & type scale (a dark, cinematic, chrome-over-video look)
@@ -473,26 +473,115 @@ fn row_stride(width: u32) -> usize {
     (bytes + 63) & !63
 }
 
-/// Fit the video dimensions into a resolution cap, keeping the aspect ratio and even sizes.
-fn fit_render_size(dw: u32, dh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let dw = dw.max(2) as f64;
-    let dh = dh.max(2) as f64;
-    let scale = (max_w as f64 / dw).min(max_h as f64 / dh).min(1.0);
-    let w = (((dw * scale).round() as u32).max(2)) & !1;
-    let h = (((dh * scale).round() as u32).max(2)) & !1;
-    (w, h)
+/// Render target information shared between the UI thread (which knows the physical window
+/// size and fit mode) and the render worker (which knows the video dimensions). Keeping this
+/// in atomics means the render loop never has to query mpv properties per frame.
+struct RenderTargets {
+    /// Physical window size packed as `w << 32 | h`.
+    display: AtomicU64,
+    /// Fit mode: 0 = Fit, 1 = Fill, 2 = Stretch.
+    fit: AtomicU8,
+    /// Current video display dimensions packed as `w << 32 | h`; 0 until a video is configured.
+    source: AtomicU64,
 }
 
-/// Render resolution for a quality preset. Preset 0 ("Native") has no cap at all: video is
-/// rendered at its full display resolution.
-fn render_size(dw: u32, dh: u32, quality: u8) -> (u32, u32) {
-    let (max_w, max_h) = match quality {
-        1 => (1920u32, 1080u32),
-        2 => (1280u32, 720u32),
-        3 => (854u32, 480u32),
-        _ => return (dw.max(2), dh.max(2)),
+impl RenderTargets {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            display: AtomicU64::new(0),
+            fit: AtomicU8::new(0),
+            source: AtomicU64::new(0),
+        })
+    }
+
+    fn pack(w: u32, h: u32) -> u64 {
+        ((w as u64) << 32) | h as u64
+    }
+
+    fn unpack(v: u64) -> (u32, u32) {
+        ((v >> 32) as u32, v as u32)
+    }
+
+    fn set_display(&self, w: u32, h: u32, fit: u8) {
+        self.display.store(Self::pack(w, h), Ordering::Relaxed);
+        self.fit.store(fit, Ordering::Relaxed);
+    }
+
+    fn display(&self) -> (u32, u32, u8) {
+        let (w, h) = Self::unpack(self.display.load(Ordering::Relaxed));
+        (w, h, self.fit.load(Ordering::Relaxed))
+    }
+
+    fn set_source(&self, w: u32, h: u32) {
+        self.source.store(Self::pack(w, h), Ordering::Relaxed);
+    }
+
+    fn source(&self) -> (u32, u32) {
+        Self::unpack(self.source.load(Ordering::Relaxed))
+    }
+}
+
+/// Resolve the current video's display dimensions. The UI thread keeps this cached; only if it
+/// has not been populated yet does the render worker fall back to querying mpv.
+fn source_dims(client: &Mpv, targets: &RenderTargets) -> (u32, u32) {
+    let (w, h) = targets.source();
+    if w > 0 && h > 0 {
+        return (w, h);
+    }
+    let mut dw = client.get_property::<i64>("dwidth").unwrap_or(0);
+    let mut dh = client.get_property::<i64>("dheight").unwrap_or(0);
+    if dw <= 0 || dh <= 0 {
+        dw = client.get_property::<i64>("width").unwrap_or(0);
+        dh = client.get_property::<i64>("height").unwrap_or(0);
+    }
+    if dw > 0 && dh > 0 {
+        let (w, h) = (dw as u32, dh as u32);
+        targets.set_source(w, h);
+        (w, h)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Render resolution for the current preset. Native (0) matches the physical pixel size of the
+/// displayed video rectangle, clamped to the source resolution: no arbitrary cap, and no wasted
+/// 4K FBO when the video is shown in a smaller window. Presets 1–3 add a hard resolution cap.
+fn render_size(dw: u32, dh: u32, quality: u8, win_w: u32, win_h: u32, fit: u8) -> (u32, u32) {
+    let dw_f = dw.max(2) as f64;
+    let dh_f = dh.max(2) as f64;
+    let mut scale = if win_w > 0 && win_h > 0 {
+        let sx = win_w as f64 / dw_f;
+        let sy = win_h as f64 / dh_f;
+        match fit {
+            // Fill and Stretch need enough pixels to cover the window.
+            1 | 2 => sx.max(sy),
+            // Fit / contain needs only the letterboxed video rectangle.
+            _ => sx.min(sy),
+        }
+    } else {
+        1.0
     };
-    fit_render_size(dw, dh, max_w, max_h)
+    if !scale.is_finite() || scale <= 0.0 {
+        scale = 1.0;
+    }
+    let cap_w = match quality {
+        1 => 1920.0,
+        2 => 1280.0,
+        3 => 854.0,
+        _ => dw_f,
+    };
+    let cap_h = match quality {
+        1 => 1080.0,
+        2 => 720.0,
+        3 => 480.0,
+        _ => dh_f,
+    };
+    // Never upscale above the source or the selected quality cap.
+    let cap_scale = (cap_w / dw_f).min(cap_h / dh_f).min(1.0);
+    scale = scale.min(cap_scale);
+    let w = (((dw_f * scale).round() as u32).max(2)) & !1;
+    let h = (((dh_f * scale).round() as u32).max(2)) & !1;
+    (w, h)
 }
 
 fn signal_ready(ready: &RenderReady, result: Result<(), String>) {
@@ -529,6 +618,7 @@ fn spawn_render_worker(
     surface: NativeSurface,
     errors: Arc<Mutex<Option<String>>>,
     budget: Arc<AtomicU8>,
+    targets: Arc<RenderTargets>,
     render_mode: Arc<AtomicU8>,
 ) -> RenderWorker {
     let stop = Arc::new(AtomicBool::new(false));
@@ -556,6 +646,7 @@ fn spawn_render_worker(
                         &thread_stop,
                         &pool,
                         &budget,
+                        &targets,
                         &thread_ready,
                         &render_mode,
                     )
@@ -569,6 +660,7 @@ fn spawn_render_worker(
                         &thread_stop,
                         &pool,
                         &budget,
+                        &targets,
                         &thread_ready,
                         &render_mode,
                     )
@@ -584,6 +676,7 @@ fn spawn_render_worker(
                 &thread_stop,
                 &pool,
                 &budget,
+                &targets,
                 &thread_ready,
                 &render_mode,
             );
@@ -640,6 +733,7 @@ fn render_loop_sw(
     stop: &Arc<AtomicBool>,
     pool: &Arc<PlanePool>,
     budget: &Arc<AtomicU8>,
+    targets: &Arc<RenderTargets>,
     ready: &RenderReady,
     render_mode: &Arc<AtomicU8>,
 ) -> Result<(), String> {
@@ -690,7 +784,7 @@ fn render_loop_sw(
     while !stop.load(Ordering::Acquire) {
         // Wait for mpv's update callback, but never longer than one frame interval: a missed or
         // coalesced callback must not stall the render loop, so update is polled every tick.
-        let _ = wake.wait(stop, Duration::from_millis(16));
+        let _ = wake.wait(stop, Duration::from_millis(100));
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -700,19 +794,19 @@ fn render_loop_sw(
             continue;
         }
 
-        // Display size of the current video. Before the first render configures the video
-        // output, `dwidth`/`dheight` are still 0 — fall back to the coded dimensions so the
-        // first frame gets rendered (which is what configures the output in the first place).
-        let mut dw = client.get_property::<i64>("dwidth").unwrap_or(0);
-        let mut dh = client.get_property::<i64>("dheight").unwrap_or(0);
-        if dw <= 0 || dh <= 0 {
-            dw = client.get_property::<i64>("width").unwrap_or(0);
-            dh = client.get_property::<i64>("height").unwrap_or(0);
-        }
-        if dw <= 0 || dh <= 0 {
+        let (dw, dh) = source_dims(&client, targets);
+        if dw == 0 || dh == 0 {
             continue;
         }
-        let (w, h) = render_size(dw as u32, dh as u32, budget.load(Ordering::Relaxed));
+        let (win_w, win_h, fit) = targets.display();
+        // Before the first UI layout has published the window size, use a modest default rather
+        // than allocating a source-resolution (e.g. 4K) target for a single startup frame.
+        let (win_w, win_h) = if win_w == 0 || win_h == 0 {
+            (1280, 720)
+        } else {
+            (win_w, win_h)
+        };
+        let (w, h) = render_size(dw, dh, budget.load(Ordering::Relaxed), win_w, win_h, fit);
 
         let stride = row_stride(w);
         let row_bytes = w as usize * 4;
@@ -1448,6 +1542,7 @@ mod gpu {
         stop: &Arc<AtomicBool>,
         pool: &Arc<PlanePool>,
         budget: &Arc<AtomicU8>,
+        targets: &Arc<RenderTargets>,
         ready: &RenderReady,
         render_mode: &Arc<AtomicU8>,
     ) -> Result<(), String> {
@@ -1530,7 +1625,7 @@ mod gpu {
         let mut format_retry: u32 = 0;
 
         while !stop.load(Ordering::Acquire) {
-            let _ = wake.wait(stop, Duration::from_millis(16));
+            let _ = wake.wait(stop, Duration::from_millis(100));
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -1540,16 +1635,17 @@ mod gpu {
                 continue;
             }
 
-            let mut dw = client.get_property::<i64>("dwidth").unwrap_or(0);
-            let mut dh = client.get_property::<i64>("dheight").unwrap_or(0);
-            if dw <= 0 || dh <= 0 {
-                dw = client.get_property::<i64>("width").unwrap_or(0);
-                dh = client.get_property::<i64>("height").unwrap_or(0);
-            }
-            if dw <= 0 || dh <= 0 {
+            let (dw, dh) = source_dims(&client, targets);
+            if dw == 0 || dh == 0 {
                 continue;
             }
-            let (w, h) = render_size(dw as u32, dh as u32, budget.load(Ordering::Relaxed));
+            let (win_w, win_h, fit) = targets.display();
+            let (win_w, win_h) = if win_w == 0 || win_h == 0 {
+                (1280, 720)
+            } else {
+                (win_w, win_h)
+            };
+            let (w, h) = render_size(dw, dh, budget.load(Ordering::Relaxed), win_w, win_h, fit);
 
             if (w, h) != size {
                 for s in slots.drain(..) {
@@ -1565,6 +1661,12 @@ mod gpu {
             // A failed dmabuf import reported by Rune (on_read error or a surface error) switches
             // this stream to GPU readback.
             if !dmabuf_disabled && failed.load(Ordering::Acquire) {
+                if debug {
+                    eprintln!(
+                        "rsmpv: dmabuf consumer reported error; switching to GPU readback (surface: {:?})",
+                        surface.last_error()
+                    );
+                }
                 dmabuf_disabled = true;
                 dmabuf_active = false;
                 for s in slots.drain(..) {
@@ -1573,6 +1675,12 @@ mod gpu {
                 render_mode.store(MODE_GPU_READBACK, Ordering::Release);
             }
             if dmabuf_active && surface.last_error().is_some() {
+                if debug {
+                    eprintln!(
+                        "rsmpv: dmabuf surface error {:?}; switching to GPU readback",
+                        surface.last_error()
+                    );
+                }
                 dmabuf_disabled = true;
                 dmabuf_active = false;
                 for s in slots.drain(..) {
@@ -1645,7 +1753,12 @@ mod gpu {
                         frame_id = frame_id.wrapping_add(1);
                         unsafe { sys::mpv_render_context_report_swap(rc) };
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if debug {
+                            eprintln!(
+                                "rsmpv: push_dmabuf failed ({e:?}); switching to GPU readback"
+                            );
+                        }
                         dmabuf_disabled = true;
                         dmabuf_active = false;
                         for s in slots.drain(..) {
@@ -1758,10 +1871,14 @@ struct State {
     _events: Option<EventWatcher>,
     errors: Arc<Mutex<Option<String>>>,
     waker: Option<Waker>,
-    /// Shared render resolution preset: 0 = Native (no cap), 1 = 1080p, 2 = 720p, 3 = 480p.
+    /// Shared render resolution preset: 0 = Native (display resolution), 1 = 1080p, 2 = 720p, 3 = 480p.
     budget: Arc<AtomicU8>,
+    /// Shared physical display size / fit mode / cached video dimensions.
+    targets: Arc<RenderTargets>,
     /// Current render path reported by the render worker (`MODE_*`).
     render_mode: Arc<AtomicU8>,
+    /// When `poll` last did a full mpv property/track refresh.
+    last_full_refresh: Instant,
 
     // Snapshot of mpv properties, refreshed in `poll`
     idle: bool,
@@ -1849,6 +1966,7 @@ fn state() -> State {
     let surface = NativeSurface::new();
     let errors = Arc::new(Mutex::new(None));
     let budget = Arc::new(AtomicU8::new(0));
+    let targets = RenderTargets::new();
     let render_mode = Arc::new(AtomicU8::new(MODE_STARTING));
 
     let render = spawn_render_worker(
@@ -1856,6 +1974,7 @@ fn state() -> State {
         surface.clone(),
         Arc::clone(&errors),
         Arc::clone(&budget),
+        Arc::clone(&targets),
         Arc::clone(&render_mode),
     );
     let events = spawn_event_watcher(Arc::clone(&mpv), Arc::clone(&errors));
@@ -1870,7 +1989,9 @@ fn state() -> State {
         errors,
         waker: None,
         budget,
+        targets,
         render_mode,
+        last_full_refresh: Instant::now(),
         idle: true,
         paused: false,
         eof: false,
@@ -1998,6 +2119,7 @@ impl State {
                 self.tracks_loaded = false;
                 self.video_w = 0;
                 self.video_h = 0;
+                self.targets.set_source(0, 0);
                 self.time = 0.0;
                 self.duration = 0.0;
                 self.title = name;
@@ -2183,7 +2305,50 @@ impl State {
         }
     }
 
-    fn refresh(&mut self) -> bool {
+    /// Lightweight per-tick refresh while playing: only the properties that change on their own
+    /// during playback (clock, EOF, buffering, errors). Tracks/titles/etc. refresh at 1 Hz in
+    /// `refresh_full`, and UI actions update the local state directly.
+    fn refresh_fast(&mut self) -> bool {
+        let mut changed = false;
+        let idle = self.mpv.get_property::<bool>("idle-active").unwrap_or(true);
+        changed |= set_if_changed(&mut self.idle, idle);
+        let paused = self.mpv.get_property::<bool>("pause").unwrap_or(true);
+        changed |= set_if_changed(&mut self.paused, paused);
+        let eof = self
+            .mpv
+            .get_property::<bool>("eof-reached")
+            .unwrap_or(false);
+        changed |= set_if_changed(&mut self.eof, eof);
+        let buffering = self
+            .mpv
+            .get_property::<bool>("paused-for-cache")
+            .unwrap_or(false);
+        changed |= set_if_changed(&mut self.buffering, buffering);
+        let time = self.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+        if (self.time - time).abs() > 1e-4 {
+            self.time = time;
+            changed = true;
+        }
+        let duration = self.mpv.get_property::<f64>("duration").unwrap_or(0.0);
+        let duration = if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            0.0
+        };
+        if (self.duration - duration).abs() > 1e-4 {
+            self.duration = duration;
+            changed = true;
+        }
+        if let Some(msg) = take_slot(&self.errors) {
+            self.status_msg = Some(msg);
+            self.pending_open = false;
+            changed = true;
+        }
+        changed
+    }
+
+    fn refresh_full(&mut self) -> bool {
         if self.preview {
             return false;
         }
@@ -2263,6 +2428,7 @@ impl State {
         changed |= set_if_changed(&mut self.has_video, has_video);
         changed |= set_if_changed(&mut self.video_w, dw.max(0));
         changed |= set_if_changed(&mut self.video_h, dh.max(0));
+        self.targets.set_source(dw.max(0) as u32, dh.max(0) as u32);
         if tracks.audio != self.audio_tracks {
             self.audio_tracks = tracks.audio;
             changed = true;
@@ -2340,10 +2506,25 @@ fn take_slot(slot: &Arc<Mutex<Option<String>>>) -> Option<String> {
 }
 
 fn poll(s: &mut State, _t: f64, tx: &mut Tx) -> bool {
-    let changed = s.refresh();
-    if !s.preview && !s.idle && !s.paused {
+    if s.preview {
+        return false;
+    }
+    let playing = !s.idle && !s.paused && !s.eof;
+    let now = Instant::now();
+    let due_full = s.pending_open
+        || !playing
+        || now.duration_since(s.last_full_refresh) >= Duration::from_millis(1000);
+    let changed = if due_full {
+        let c = s.refresh_full();
+        s.last_full_refresh = now;
+        c
+    } else {
+        s.refresh_fast()
+    };
+    if playing {
         // Keep the clock/scrub bar moving even for audio-only playback (no video frames).
-        tx.wake_after(Duration::from_millis(33));
+        // 10 Hz is plenty for a progress bar and cuts UI rebuilds/mpv reads by 3x.
+        tx.wake_after(Duration::from_millis(100));
     }
     changed
 }
@@ -3991,6 +4172,14 @@ fn toast(msg: &str) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let accent = ember();
     let fullscreen = cx.is_full_screen();
+    let (vw, vh) = cx.window_size();
+    let scale = cx.env().scale;
+    if scale.is_finite() && scale > 0.0 && vw.is_finite() && vh.is_finite() && vw > 0.0 && vh > 0.0
+    {
+        let pw = (vw * scale).round().clamp(0.0, 16384.0) as u32;
+        let ph = (vh * scale).round().clamp(0.0, 16384.0) as u32;
+        s.targets.set_display(pw, ph, s.fit_mode);
+    }
     let idle = s.idle && !s.pending_open;
     let loading = !idle && !s.has_video && s.pending_open;
     let audio_only = !idle && !s.has_video && !s.pending_open;

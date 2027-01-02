@@ -19,9 +19,9 @@ path is shown in the Settings panel.
 - **Playback speed** panel: `0.5x · 0.75x · 1x · 1.25x · 1.5x · 2x`.
 - **Audio and subtitles** panel: pick audio tracks, toggle subtitles/off, auto-sync, subtitle scale,
   and load external subtitle files (`.srt`, `.vtt`, `.ass`, …).
-- **Settings** panel: quality (Native default with no render cap, plus 1080p / 720p / 480p caps for
-  low-power machines), picture fit (`Fit` / `Fill` / `Stretch`),
-  sound, loop, fullscreen, and open media.
+- **Settings** panel: quality (Native default renders at the physical pixel size of the displayed
+  video rectangle with no resolution cap, plus 1080p / 720p / 480p caps for low-power machines),
+  picture fit (`Fit` / `Fill` / `Stretch`), sound, loop, fullscreen, and open media.
 - Drag and drop files onto the window to play them; native open-file dialog (`O` / `Ctrl+O`).
 - Audio-only files get an ambient artwork stage; loading shows a warm "Starting playback" splash.
 - `Ends at HH:MM` hint computed from the remaining playback time.
@@ -97,6 +97,10 @@ rsmpv video.mp4       # start playing a file
   `native-file-dialog` feature enabled (XDG portal file chooser on Linux).
 - The render context must exist before a file is opened; `state()` waits for the render worker
   handshake before calling `loadfile` so mpv always configures video output.
-- Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path,
-  `RSMPV_NO_DMABUF=1` forces GPU readback, and `RSMPV_SOFTWARE_RENDER=1` forces the software
-  renderer.
+- The render worker caches video dimensions and reads the physical window size / fit mode from
+  atomics published by the UI thread, so it does not call back into mpv on every frame. While
+  playing, the UI clock refreshes at 10 Hz and full mpv metadata/track polling happens only once per
+  second (immediately after opening, seeking or other actions).
+- Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path and
+  fallback reasons, `RSMPV_NO_DMABUF=1` forces GPU readback, and `RSMPV_SOFTWARE_RENDER=1` forces
+  the software renderer.
