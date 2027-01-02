@@ -5416,9 +5416,7 @@ fn cover(s: &State, loading: bool) -> El {
         .label("Resume playback")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .size(80.0, 80.0)
-        .center()
-        .radius(40.0)
+        .size(40.0, 40.0)
         .fill(Color::TRANSPARENT)
         .child(icon(&icons::PLAY_SOLID, 40.0).color(white(0.95)))
         .on_press(|s: &mut State| s.toggle_play());
@@ -5444,7 +5442,7 @@ fn cover(s: &State, loading: bool) -> El {
     if loading {
         info = info.child(text("Starting playback").font(ROW_LABEL).color(white(0.86)));
     } else {
-        info = info.child(el().key("cover-action").mt(14.0).child(play_button));
+        info = info.child(el().key("cover-action").mt(12.0).child(play_button));
     }
 
     let scrim = el()
