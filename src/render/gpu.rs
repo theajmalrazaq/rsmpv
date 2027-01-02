@@ -206,13 +206,19 @@ pub(super) fn render_loop_gpu(
         if stats && stat_t.elapsed() >= Duration::from_secs(2) {
             let dt = stat_t.elapsed().as_secs_f64();
             let draws = surface.counts().0;
+            let drops = client.get_property::<i64>("frame-drop-count").unwrap_or(-1);
+            let dec_drops = client
+                .get_property::<i64>("decoder-frame-drop-count")
+                .unwrap_or(-1);
             eprintln!(
-                "rsmpv: stats push={:.1}/s draw={:.1}/s wait={:.1}ms/s fence_ok={} finish={}",
+                "rsmpv: stats push={:.1}/s draw={:.1}/s wait={:.1}ms/s fence_ok={} finish={} drop={} dec_drop={}",
                 stat_pushes as f64 / dt,
                 draws.saturating_sub(stat_draws) as f64 / dt,
                 stat_wait.as_secs_f64() * 1000.0 / dt,
                 stat_fence_ok,
                 stat_finish,
+                drops,
+                dec_drops,
             );
             stat_t = Instant::now();
             stat_pushes = 0;
