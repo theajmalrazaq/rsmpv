@@ -19,13 +19,20 @@ API. The active path is shown in the Settings panel.
 
 - Full-window player with a dark, cinematic overlay UI (glass top/bottom scrims, glass popover panels).
 - Playback controls: play/pause, ±10 s skip, scrub bar with drag-to-seek, volume slider and mute, loop.
+- **Video chapters**: chapter segments on the seek bar, current chapter label, a scrollable chapter
+  panel with click-to-jump, and `PageUp` / `PageDown` chapter navigation.
+- **Streaming links**: pass a URL on the command line or copy one to the clipboard and press `U` /
+  `Ctrl+U` (or the landing screen's **Paste link** button). HLS/DASH/RTSP support follows the
+  installed libmpv/ffmpeg build; page URLs such as YouTube need `yt-dlp` available to mpv.
+- **Screenshot**: press `P` / `Ctrl+P` to save a frame PNG to `~/Pictures` (or `$HOME`).
 - **Playback speed** panel: `0.5x · 0.75x · 1x · 1.25x · 1.5x · 2x`.
 - **Audio and subtitles** panel: pick audio tracks, toggle subtitles/off, auto-sync, subtitle scale,
   and load external subtitle files (`.srt`, `.vtt`, `.ass`, …).
 - **Settings** panel: quality (Native default renders at the physical pixel size of the displayed
   video rectangle with no resolution cap, plus 1080p / 720p / 480p caps for low-power machines),
   picture fit (`Fit` / `Fill` / `Stretch`), sound, loop, fullscreen, and open media.
-- Drag and drop files onto the window to play them; native open-file dialog (`O` / `Ctrl+O`).
+- Drag and drop files (or a URL copied as a link and pasted via `U`) to play them; native open-file
+  dialog (`O` / `Ctrl+O`).
 - Audio-only files get an ambient artwork stage; loading shows a warm "Starting playback" splash.
 - `Ends at HH:MM` hint computed from the remaining playback time.
 
@@ -92,6 +99,9 @@ rsmpv video.mp4       # start playing a file
 | `C` | Audio & subtitles panel |
 | `F` | Toggle fullscreen |
 | `O` / `Ctrl+O` | Open media file |
+| `U` / `Ctrl+U` | Open streaming URL from clipboard |
+| `P` / `Ctrl+P` | Save screenshot to `~/Pictures` |
+| `PageUp` / `PageDown` | Previous / next chapter |
 | `0` | Jump to start |
 | `,` / `.` | Previous / next frame |
 | `Esc` | Close panel, then leave fullscreen |
@@ -99,8 +109,8 @@ rsmpv video.mp4       # start playing a file
 ## Layout
 
 - `src/main.rs` — the whole player: libmpv GPU/software render worker, event watcher, app state,
-  Lucide icon set, view tree (top bar, transport/scrub bar, glass panels), and headless preview
-  scenes (`--scene playing|paused|speed|audio|settings|loading|audioonly|empty --snap out.png`).
+  Lucide icon set, view tree (top bar, transport/scrub bar, chapters/glass panels), and headless
+  preview scenes (`--scene playing|paused|speed|audio|chapters|settings|loading|audioonly|empty --snap out.png`).
   Preview snapshots use Rune's dev tooling and require `--features dev-tools` in a debug build.
 - `packaging/` — desktop entry and app icon.
 - `install.sh` — per-user installer.

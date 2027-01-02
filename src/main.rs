@@ -19,7 +19,7 @@ use libmpv2::Mpv;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, PlaneRecycler};
 use rune::{
     col, el, icon, row, text, App, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon,
-    Key, KeyEvent, NativeSurface, Phase, SurfaceFit, TextStyle, Tx, Waker,
+    Key, KeyEvent, NativeSurface, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, Waker,
 };
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
@@ -47,6 +47,7 @@ const SUB_SCALES: [f64; 4] = [0.9, 1.0, 1.15, 1.3];
 
 const PANEL_W_SPEED: f32 = 384.0;
 const PANEL_W_AUDIO: f32 = 440.0;
+const PANEL_W_CHAPTERS: f32 = 360.0;
 const PANEL_W_SETTINGS: f32 = 392.0;
 const PANEL_RADIUS: f32 = 22.0;
 const PANEL_RIGHT: f32 = 26.0;
@@ -96,7 +97,14 @@ enum Panel {
     None,
     Speed,
     Audio,
+    Chapters,
     Settings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Chapter {
+    time: f64,
+    title: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +218,16 @@ mod icons {
         FOLDER_OPEN,
         "lucide-folder-open",
         r#"<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>"#
+    );
+    lucide!(
+        LINK,
+        "lucide-link",
+        r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
+    );
+    lucide!(
+        LIST,
+        "lucide-list",
+        r#"<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>"#
     );
     lucide!(
         FILM,
@@ -2158,6 +2176,7 @@ struct State {
     tracks_loaded: bool,
     audio_tracks: Vec<Track>,
     sub_tracks: Vec<Track>,
+    chapters: Vec<Chapter>,
     auto_sync: bool,
     sub_scale: f64,
 
@@ -2270,6 +2289,7 @@ fn state() -> State {
         tracks_loaded: false,
         audio_tracks: Vec::new(),
         sub_tracks: Vec::new(),
+        chapters: Vec::new(),
         auto_sync: true,
         sub_scale: 1.0,
         panel: Panel::None,
@@ -2356,14 +2376,55 @@ fn read_tracks(mpv: &Mpv) -> Tracks {
     out
 }
 
+fn read_chapters(mpv: &Mpv) -> Vec<Chapter> {
+    let Ok(count) = mpv.get_property::<i64>("chapter-list/count") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..count.max(0) {
+        let time = mpv
+            .get_property::<f64>(&format!("chapter-list/{i}/time"))
+            .unwrap_or(0.0);
+        if !time.is_finite() || time < 0.0 {
+            continue;
+        }
+        let title = mpv
+            .get_property::<String>(&format!("chapter-list/{i}/title"))
+            .unwrap_or_default();
+        let title = title.trim();
+        let title = if title.is_empty() {
+            format!("Chapter {}", out.len() + 1)
+        } else {
+            title.to_string()
+        };
+        out.push(Chapter { time, title });
+    }
+    out.sort_by(|a, b| a.time.total_cmp(&b.time));
+    out
+}
+
 impl State {
     fn open_path(&mut self, path: PathBuf) {
-        self.preview = false;
         let target = path.to_string_lossy().into_owned();
         if target.is_empty() {
             return;
         }
         let name = file_name_of(&target);
+        self.load_target(target, name);
+    }
+
+    fn open_url(&mut self, url: String) {
+        let url = url.trim().to_string();
+        if !looks_like_url(&url) {
+            self.status_msg = Some("Clipboard does not contain a playable URL".into());
+            return;
+        }
+        let name = url_display_name(&url);
+        self.load_target(url, name);
+    }
+
+    fn load_target(&mut self, target: String, name: String) {
+        self.preview = false;
         // New file should always start playing, even if the previous one was paused.
         let _ = self.mpv.set_property("pause", false);
         match self.mpv.command("loadfile", &[&target, "replace"]) {
@@ -2385,11 +2446,72 @@ impl State {
                 self.title = name;
                 self.audio_tracks.clear();
                 self.sub_tracks.clear();
+                self.chapters.clear();
                 self.panel = Panel::None;
             }
             Err(e) => {
                 self.pending_open = false;
                 self.status_msg = Some(format!("Could not open {name}: {e}"));
+            }
+        }
+    }
+
+    fn current_chapter_index(&self) -> Option<usize> {
+        chapter_index_at(&self.chapters, self.time)
+    }
+
+    fn jump_chapter(&mut self, dir: i32) {
+        if self.chapters.is_empty() {
+            return;
+        }
+        let cur = self.current_chapter_index().unwrap_or(0);
+        let next = if dir < 0 {
+            if cur == 0 {
+                0
+            } else if self.time - self.chapters[cur].time > 2.5 {
+                cur
+            } else {
+                cur - 1
+            }
+        } else {
+            (cur + 1).min(self.chapters.len() - 1)
+        };
+        let target = self.chapters[next].time;
+        let max = if self.duration > 0.0 {
+            self.duration
+        } else {
+            target
+        };
+        let target = target.clamp(0.0, max);
+        self.seek(target, false);
+        self.time = target;
+        self.eof = false;
+    }
+
+    fn save_screenshot(&mut self) {
+        if self.idle {
+            return;
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let pictures = home.join("Pictures");
+        let dir = if pictures.is_dir() { pictures } else { home };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("rsmpv-{secs}.png"));
+        let path_str = path.to_string_lossy().into_owned();
+        match self
+            .mpv
+            .command("screenshot-to-file", &[&path_str, "video"])
+        {
+            Ok(()) => {
+                self.status_msg = Some(format!("Saved screenshot: {}", path.display()));
+            }
+            Err(e) => {
+                self.status_msg = Some(format!("Screenshot failed: {e}"));
             }
         }
     }
@@ -2700,6 +2822,13 @@ impl State {
         changed |= set_if_changed(&mut self.video_track, video_track);
         changed |= set_if_changed(&mut self.tracks_loaded, tracks_loaded);
 
+        let chapters = if idle {
+            Vec::new()
+        } else {
+            read_chapters(&self.mpv)
+        };
+        changed |= set_if_changed(&mut self.chapters, chapters);
+
         let auto_sync = self
             .mpv
             .get_property::<String>("sub-auto")
@@ -2812,6 +2941,14 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 open_dialog(s, tx);
                 return true;
             }
+            if t.eq_ignore_ascii_case("u") {
+                open_url_from_clipboard(tx);
+                return true;
+            }
+            if t.eq_ignore_ascii_case("p") {
+                s.save_screenshot();
+                return true;
+            }
         }
         return false;
     }
@@ -2828,6 +2965,8 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t.eq_ignore_ascii_case("f") => tx.toggle_full_screen(),
         Key::Text(t) if t.eq_ignore_ascii_case("l") => s.toggle_loop(),
         Key::Text(t) if t.eq_ignore_ascii_case("o") => open_dialog(s, tx),
+        Key::Text(t) if t.eq_ignore_ascii_case("u") => open_url_from_clipboard(tx),
+        Key::Text(t) if t.eq_ignore_ascii_case("p") => s.save_screenshot(),
         Key::Text(t) if t.eq_ignore_ascii_case("s") => s.cycle_speed(),
         Key::Text(t) if t == "<" || t == "[" => s.step_speed(-1),
         Key::Text(t) if t == ">" || t == "]" => s.step_speed(1),
@@ -2849,6 +2988,8 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => s.nudge(SEEK_STEP),
         Key::Up => s.change_volume(VOLUME_STEP),
         Key::Down => s.change_volume(-VOLUME_STEP),
+        Key::PageUp => s.jump_chapter(-1),
+        Key::PageDown => s.jump_chapter(1),
         Key::Escape => {
             if s.panel != Panel::None {
                 s.panel = Panel::None;
@@ -2915,6 +3056,47 @@ fn file_name_of(path: &str) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| path.to_string())
+}
+
+fn looks_like_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    [
+        "http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "mms://", "ftp://",
+        "file://",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn url_display_name(url: &str) -> String {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let rest = no_query
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(no_query);
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let host = parts.next().unwrap_or(rest);
+    let path_name = parts.last();
+    match path_name {
+        Some(seg) if !seg.is_empty() => seg.to_string(),
+        _ => host.to_string(),
+    }
+}
+
+fn chapter_index_at(chapters: &[Chapter], time: f64) -> Option<usize> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let mut idx = 0;
+    for (i, ch) in chapters.iter().enumerate() {
+        if ch.time <= time + 0.05 {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    Some(idx)
 }
 
 fn ellipsize(text: &str, max_chars: usize) -> String {
@@ -3034,6 +3216,27 @@ fn open_dialog(_s: &mut State, tx: &mut Tx) {
     });
 }
 
+fn open_url_from_clipboard(tx: &mut Tx) {
+    tx.read_clipboard(|s: &mut State, content, _| {
+        let url = if let Some(url) = content.url() {
+            Some(url.to_string())
+        } else {
+            let text = content.text().trim();
+            if looks_like_url(text) {
+                Some(text.to_string())
+            } else {
+                None
+            }
+        };
+        match url {
+            Some(url) => s.open_url(url),
+            None => {
+                s.status_msg = Some("Clipboard does not contain a playable URL".into());
+            }
+        }
+    });
+}
+
 fn open_subtitle_dialog(tx: &mut Tx) {
     let options = FileDialogOptions {
         title: "Load subtitle".into(),
@@ -3137,6 +3340,26 @@ fn primary_pill(key: &str, glyph: &'static Icon, caption: &'static str, a11y: &'
         .child(text(caption).font(BTN_STYLE).color(DARK_INK))
 }
 
+fn ghost_pill(key: &str, glyph: &'static Icon, caption: &'static str, a11y: &'static str) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .items_center()
+        .gap(8.0)
+        .px(20.0)
+        .py(11.0)
+        .radius(999.0)
+        .fill(white(0.10))
+        .hover(white(0.16))
+        .press(white(0.22))
+        .border(1.0, white(0.14))
+        .child(icon(glyph, 17.0).color(Color::WHITE))
+        .child(text(caption).font(BTN_STYLE).color(Color::WHITE))
+}
+
 fn keycap(label: &'static str) -> El {
     el().px(6.0)
         .py(2.0)
@@ -3238,6 +3461,158 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
         1.0
     };
     let a11y = format!("{} / {}", fmt_time(shown), fmt_time(duration));
+    let current_idx = chapter_index_at(&s.chapters, shown);
+
+    let mut seek = el()
+        .key("seek")
+        .role("slider")
+        .label("Playback position")
+        .range_value(shown, 0.0, duration.max(1e-6))
+        .range_step(step)
+        .a11y_value(a11y)
+        .grow(1.0)
+        .h(SCRUB_H)
+        .on_layout(|s: &mut State, [_, _, width, _]| {
+            if (s.scrub_w - width).abs() > 0.5 {
+                s.scrub_w = width;
+            }
+        })
+        .on_step(move |s: &mut State, steps: i32, _| {
+            if s.duration > 0.0 {
+                let next = (s.time + steps as f64 * step).clamp(0.0, s.duration);
+                s.seek(next, false);
+                s.time = next;
+            }
+        })
+        .on_set_value(|s: &mut State, value: f64, _| {
+            if s.duration > 0.0 {
+                let next = value.clamp(0.0, s.duration);
+                s.seek(next, false);
+                s.time = next;
+            }
+        })
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            if s.duration <= 0.0 {
+                return;
+            }
+            let w = d.w.max(KNOB * 2.0);
+            let travel = w - KNOB;
+            let frac = ((d.x - KNOB * 0.5) / travel).clamp(0.0, 1.0) as f64;
+            let target = frac * s.duration;
+            match d.phase {
+                Phase::Down => {
+                    d.data = s.time as f32;
+                    s.scrub_target = Some(target);
+                    s.seek(target, true);
+                    tx.instant();
+                }
+                Phase::Move => {
+                    s.scrub_target = Some(target);
+                    s.seek(target, true);
+                    tx.instant();
+                }
+                Phase::Up => {
+                    s.scrub_target = None;
+                    let final_time = if d.cancelled() {
+                        f64::from(d.data)
+                    } else {
+                        target
+                    };
+                    s.seek(final_time, false);
+                    s.time = final_time;
+                    tx.instant();
+                }
+            }
+        });
+
+    let active_end = KNOB * 0.5 + progress * travel;
+    let mut bounds: Vec<f64> = Vec::new();
+    if duration > 0.0 {
+        bounds.push(0.0);
+        for ch in &s.chapters {
+            if ch.time > 0.05
+                && ch.time < duration - 0.05
+                && bounds.last().is_none_or(|last| ch.time - *last > 0.25)
+            {
+                bounds.push(ch.time);
+            }
+        }
+        bounds.push(duration);
+    }
+    let segment_count = if duration > 0.0 {
+        bounds.len().saturating_sub(1)
+    } else {
+        0
+    };
+    if segment_count > 1 {
+        let gap = 3.0;
+        for k in 0..segment_count {
+            let x0 = (bounds[k] / duration) as f32 * w;
+            let x1 = (bounds[k + 1] / duration) as f32 * w;
+            let left_trim = if k > 0 { gap * 0.5 } else { 0.0 };
+            let right_trim = if k + 1 < segment_count {
+                gap * 0.5
+            } else {
+                0.0
+            };
+            let x = x0 + left_trim;
+            let seg_w = (x1 - x0 - left_trim - right_trim).max(0.0);
+            if seg_w < 0.5 {
+                continue;
+            }
+            let base = if current_idx == Some(k) {
+                white(0.30)
+            } else {
+                white(0.22)
+            };
+            seek = seek.child(
+                el().key(format!("seek-chapter-{k}"))
+                    .size(seg_w, TRACK_H)
+                    .absolute(x, (SCRUB_H - TRACK_H) / 2.0)
+                    .radius(TRACK_H / 2.0)
+                    .fill(base)
+                    .a11y_hidden(),
+            );
+            let filled = (active_end - x).clamp(0.0, seg_w);
+            if filled > 0.25 {
+                seek = seek.child(
+                    el().key(format!("seek-chapter-fill-{k}"))
+                        .size(filled, TRACK_H)
+                        .absolute(x, (SCRUB_H - TRACK_H) / 2.0)
+                        .radius(TRACK_H / 2.0)
+                        .fill(white(0.94))
+                        .a11y_hidden(),
+                );
+            }
+        }
+    } else {
+        seek = seek
+            .child(
+                el().key("seek-track")
+                    .size(w, TRACK_H)
+                    .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
+                    .radius(TRACK_H / 2.0)
+                    .fill(white(0.22))
+                    .a11y_hidden(),
+            )
+            .child(
+                el().key("seek-fill")
+                    .size(fill_w, TRACK_H)
+                    .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
+                    .radius(TRACK_H / 2.0)
+                    .fill(white(0.94))
+                    .a11y_hidden(),
+            );
+    }
+    seek = seek.child(
+        el().key("seek-knob")
+            .size(KNOB, KNOB)
+            .absolute(progress * travel, (SCRUB_H - KNOB) / 2.0)
+            .radius(KNOB / 2.0)
+            .fill(Color::WHITE)
+            .shadow(0.0, 4.0, black(0.5))
+            .a11y_hidden(),
+    );
 
     row()
         .key("seek-row")
@@ -3251,93 +3626,7 @@ fn scrub_bar(s: &State, _accent: Color) -> El {
                 .font(TIME_STYLE)
                 .color(Color::WHITE),
         )
-        .child(
-            el().key("seek")
-                .role("slider")
-                .label("Playback position")
-                .range_value(shown, 0.0, duration.max(1e-6))
-                .range_step(step)
-                .a11y_value(a11y)
-                .grow(1.0)
-                .h(SCRUB_H)
-                .on_layout(|s: &mut State, [_, _, width, _]| {
-                    if (s.scrub_w - width).abs() > 0.5 {
-                        s.scrub_w = width;
-                    }
-                })
-                .on_step(move |s: &mut State, steps: i32, _| {
-                    if s.duration > 0.0 {
-                        let next = (s.time + steps as f64 * step).clamp(0.0, s.duration);
-                        s.seek(next, false);
-                        s.time = next;
-                    }
-                })
-                .on_set_value(|s: &mut State, value: f64, _| {
-                    if s.duration > 0.0 {
-                        let next = value.clamp(0.0, s.duration);
-                        s.seek(next, false);
-                        s.time = next;
-                    }
-                })
-                .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
-                    if s.duration <= 0.0 {
-                        return;
-                    }
-                    let w = d.w.max(KNOB * 2.0);
-                    let travel = w - KNOB;
-                    let frac = ((d.x - KNOB * 0.5) / travel).clamp(0.0, 1.0) as f64;
-                    let target = frac * s.duration;
-                    match d.phase {
-                        Phase::Down => {
-                            d.data = s.time as f32;
-                            s.scrub_target = Some(target);
-                            s.seek(target, true);
-                            tx.instant();
-                        }
-                        Phase::Move => {
-                            s.scrub_target = Some(target);
-                            s.seek(target, true);
-                            tx.instant();
-                        }
-                        Phase::Up => {
-                            s.scrub_target = None;
-                            let final_time = if d.cancelled() {
-                                f64::from(d.data)
-                            } else {
-                                target
-                            };
-                            s.seek(final_time, false);
-                            s.time = final_time;
-                            tx.instant();
-                        }
-                    }
-                })
-                .child(
-                    el().key("seek-track")
-                        .size(w, TRACK_H)
-                        .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
-                        .radius(TRACK_H / 2.0)
-                        .fill(white(0.22))
-                        .a11y_hidden(),
-                )
-                .child(
-                    el().key("seek-fill")
-                        .size(fill_w, TRACK_H)
-                        .absolute(0.0, (SCRUB_H - TRACK_H) / 2.0)
-                        .radius(TRACK_H / 2.0)
-                        .fill(white(0.94))
-                        .a11y_hidden(),
-                )
-                .child(
-                    el().key("seek-knob")
-                        .size(KNOB, KNOB)
-                        .absolute(progress * travel, (SCRUB_H - KNOB) / 2.0)
-                        .radius(KNOB / 2.0)
-                        .fill(Color::WHITE)
-                        .shadow(0.0, 4.0, black(0.5))
-                        .a11y_hidden(),
-                ),
-        )
+        .child(seek)
         .child(
             text(format!("-{}", fmt_time(remaining)))
                 .key("time-remaining")
@@ -3397,29 +3686,37 @@ fn volume_slider(s: &State) -> El {
 }
 
 fn center_status(s: &State) -> String {
-    if s.eof {
-        return "Finished".into();
-    }
-    if s.buffering {
-        return "Buffering…".into();
-    }
-    if s.idle {
-        return String::new();
-    }
-    if s.duration > 0.0 {
+    let base = if s.eof {
+        "Finished".to_string()
+    } else if s.buffering {
+        "Buffering…".to_string()
+    } else if s.idle {
+        String::new()
+    } else if s.duration > 0.0 {
         let remaining = (s.duration - s.time).max(0.0);
         if remaining > 0.5 {
-            return ends_at(remaining);
+            ends_at(remaining)
+        } else {
+            "Ended".into()
         }
-        return "Ended".into();
+    } else if s.pending_open {
+        "Starting playback".into()
+    } else if s.paused {
+        "Paused".into()
+    } else {
+        String::new()
+    };
+    if let Some(idx) = chapter_index_at(&s.chapters, s.time) {
+        let title = ellipsize(s.chapters[idx].title.trim(), 24);
+        if !title.is_empty() {
+            return if base.is_empty() {
+                title
+            } else {
+                format!("{title}  ·  {base}")
+            };
+        }
     }
-    if s.pending_open {
-        return "Starting playback".into();
-    }
-    if s.paused {
-        return "Paused".into();
-    }
-    String::new()
+    base
 }
 
 fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
@@ -3530,6 +3827,19 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|s: &mut State| s.toggle_loop());
 
+    let chapters_btn = (!s.chapters.is_empty()).then(|| {
+        icon_button(
+            "chapters",
+            &icons::LIST,
+            "Chapters",
+            s.panel == Panel::Chapters,
+            true,
+            21.0,
+            accent,
+        )
+        .on_press(|s: &mut State| s.panel = toggle_panel(s.panel, Panel::Chapters))
+    });
+
     let cap_btn = icon_button(
         "captions",
         &icons::CAPTIONS,
@@ -3582,11 +3892,15 @@ fn bottom_bar(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|_s: &mut State, tx: &mut Tx| tx.toggle_full_screen());
 
-    let right = row()
+    let mut right = row()
         .key("transport-right")
         .items_center()
         .gap(4.0)
-        .child(loop_btn)
+        .child(loop_btn);
+    if let Some(chapters) = chapters_btn {
+        right = right.child(chapters);
+    }
+    let right = right
         .child(cap_btn)
         .child(speed_btn)
         .child(settings_btn)
@@ -4203,11 +4517,93 @@ fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(open)
 }
 
+fn chapters_panel(s: &State, accent: Color) -> El {
+    let current = chapter_index_at(&s.chapters, s.time);
+    let mut list = col().key("chapter-list").w_full().gap(3.0);
+    for (i, ch) in s.chapters.iter().enumerate() {
+        let selected = current == Some(i);
+        let row = row()
+            .key(format!("chapter-{i}"))
+            .role("button")
+            .label(format!("Chapter {}: {}", i + 1, ch.title))
+            .checked(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(11.0)
+            .fill(if selected {
+                white(0.12)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if selected { white(0.15) } else { white(0.07) })
+            .press(white(0.16))
+            .child(
+                text(format!("{:02}", i + 1))
+                    .w(22.0)
+                    .font(TINY)
+                    .color(if selected { accent } else { white(0.45) }),
+            )
+            .child(
+                col()
+                    .gap(1.0)
+                    .grow(1.0)
+                    .child(
+                        text(ellipsize(ch.title.trim(), 32))
+                            .font(ROW_LABEL)
+                            .color(if selected { Color::WHITE } else { white(0.84) }),
+                    )
+                    .child(text(fmt_time(ch.time)).font(TINY).color(white(0.45))),
+            );
+        let row = if selected {
+            row.child(icon(&icons::CHECK, 14.0).color(accent))
+        } else {
+            row
+        };
+        let row = row.on_press(move |s: &mut State| {
+            if let Some(ch) = s.chapters.get(i) {
+                let t = ch.time;
+                s.seek(t, false);
+                s.time = t;
+                s.eof = false;
+            }
+        });
+        list = list.child(row);
+    }
+    let list_h = (s.chapters.len() as f32 * 50.0).clamp(64.0, 300.0);
+    panel_shell("chapters-panel", PANEL_W_CHAPTERS)
+        .child(panel_header("Chapters"))
+        .child(
+            text(format!(
+                "{} chapters · click to jump · PageUp / PageDown",
+                s.chapters.len()
+            ))
+            .font(TINY)
+            .color(white(0.52)),
+        )
+        .child(
+            col()
+                .key("chapters-scroll")
+                .w_full()
+                .h(list_h)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+}
+
 fn panel(s: &State, accent: Color, fullscreen: bool) -> Option<El> {
     match s.panel {
         Panel::None => None,
         Panel::Speed => Some(speed_panel(s)),
         Panel::Audio => Some(audio_panel(s, accent)),
+        Panel::Chapters => Some(chapters_panel(s, accent)),
         Panel::Settings => Some(settings_panel(s, accent, fullscreen)),
     }
 }
@@ -4304,15 +4700,28 @@ fn landing(accent: Color) -> El {
                 .color(white(0.58)),
         )
         .child(
-            row().pt(8.0).child(
-                primary_pill(
-                    "open-hero",
-                    &icons::FOLDER_OPEN,
-                    "Open file",
-                    "Open a media file",
+            row()
+                .pt(8.0)
+                .gap(10.0)
+                .items_center()
+                .child(
+                    primary_pill(
+                        "open-hero",
+                        &icons::FOLDER_OPEN,
+                        "Open file",
+                        "Open a media file",
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
                 )
-                .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
-            ),
+                .child(
+                    ghost_pill(
+                        "open-link-hero",
+                        &icons::LINK,
+                        "Paste link",
+                        "Open a streaming URL from the clipboard",
+                    )
+                    .on_press(|_s: &mut State, tx: &mut Tx| open_url_from_clipboard(tx)),
+                ),
         );
 
     let hints = row()
@@ -4324,7 +4733,9 @@ fn landing(accent: Color) -> El {
         .child(hint_pair("Space", "Play / pause"))
         .child(hint_pair("← →", "Seek 10s"))
         .child(hint_pair("F", "Fullscreen"))
-        .child(hint_pair("O", "Open"));
+        .child(hint_pair("O", "Open"))
+        .child(hint_pair("U", "Paste link"))
+        .child(hint_pair("P", "Screenshot"));
 
     backdrop("landing-bg", accent, false)
         .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx))
@@ -4506,6 +4917,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 // Headless preview scenes (for `--scene playing --snap preview.png` and visual tests)
 // ---------------------------------------------------------------------------------------------
 
+fn demo_chapters() -> Vec<Chapter> {
+    [
+        (0.0, "Opening"),
+        (420.0, "The Cyclops"),
+        (1620.0, "Circe's Island"),
+        (2580.0, "The Underworld"),
+        (4020.0, "Sirens and Scylla"),
+        (6030.0, "Calypso"),
+        (8460.0, "Homecoming"),
+    ]
+    .into_iter()
+    .map(|(time, title)| Chapter {
+        time,
+        title: title.to_string(),
+    })
+    .collect()
+}
+
 fn demo_tracks() -> (Vec<Track>, Vec<Track>) {
     (
         vec![Track {
@@ -4549,6 +4978,7 @@ fn scene_paused(s: &mut State) {
     let (a, subs) = demo_tracks();
     s.audio_tracks = a;
     s.sub_tracks = subs;
+    s.chapters = demo_chapters();
     let _ = s.surface.push_bytes(synthetic(640, 360, 0), 1);
 }
 
@@ -4574,6 +5004,11 @@ fn scene_audio(s: &mut State) {
 fn scene_settings(s: &mut State) {
     scene_paused(s);
     s.panel = Panel::Settings;
+}
+
+fn scene_chapters(s: &mut State) {
+    scene_paused(s);
+    s.panel = Panel::Chapters;
 }
 
 fn scene_empty(s: &mut State) {
@@ -4628,6 +5063,7 @@ fn main() {
             ("paused", scene_paused),
             ("speed", scene_speed),
             ("audio", scene_audio),
+            ("chapters", scene_chapters),
             ("settings", scene_settings),
             ("loading", scene_loading),
             ("audioonly", scene_audioonly),
