@@ -94,6 +94,59 @@ local debug scene snapshots, opt back into Rune's dev tooling explicitly:
 cargo run --features dev-tools -- --scene playing --snap out.png
 ```
 
+## Performance
+
+rsmpv is not faster than mpv: mpv/libmpv does the playback underneath, and rsmpv adds a Rune
+interface on top. On the same files, with hardware decoding enabled for every player, it uses a
+few percentage points more CPU and roughly 45–47 MiB more peak memory than plain mpv; VLC is
+leaner still on both clips. These are the measured numbers, not a claim that a Rust frontend beats
+C/mpv.
+
+Test setup: Intel UHD Graphics 620 (VAAPI / Intel iHD), 8 logical CPUs, 1920×1080 @ 60 Hz display,
+Hyprland 0.57.2 on Wayland, PipeWire audio. All three players showed a 960×620 floating window on
+that display and played the same clip for 30 s, three runs each (numbers are means of three).
+Two test clips were used, both 30.03 s, 23.976 fps H.264 + AAC:
+
+- **1080p**: 1920×1080, ~9.1 Mbps.
+- **4K**: 3840×2160, ~22.6 Mbps — the same 1080p clip upscaled with `ffmpeg
+  scale=3840:2160:flags=lanczos` and re-encoded with `libx264 -preset ultrafast -crf 20` (not a
+  native 4K source). The 1080p clip was also re-encoded with the same x264 settings from a 1080p
+  BluRay source, so these are relative comparisons rather than absolute BluRay-cost figures.
+
+| Clip | Player | CPU (% of one core, mean) | Peak RSS (MiB) | Dropped / lost frames (mean) |
+| --- | --- | ---: | ---: | ---: |
+| 1080p | **rsmpv** | 25.3% | 250.1 | 11.0 |
+| 1080p | mpv 0.42.0 | 20.3% | 203.7 | 0.3 (0–1) |
+| 1080p | VLC 3.0.24 (Flathub) | 15.7% | 141.4 | 0.0 (0–0) |
+| 4K upscale | **rsmpv** | 29.0% | 288.8 | 29.3 (26–31) |
+| 4K upscale | mpv 0.42.0 | 21.3% | 245.6 | 2.0 (0–6) |
+| 4K upscale | VLC 3.0.24 (Flathub) | 18.3% | 198.2 | 2.0 (1–3) |
+
+CPU is the time-averaged process CPU (user + system) as a percentage of one core, so it stays
+below 100% because VAAPI decoding runs on the GPU and the CPU mainly handles UI, compositing and
+audio. Peak RSS is the process high-water mark from GNU `time -v` (1.9, built locally because GNU
+time was not preinstalled) for rsmpv and mpv:
+
+- **rsmpv** was the GitHub Actions release artifact at commit `fbaef0b`, installed with
+  `install.sh`, run with a fresh `XDG_STATE_HOME` and stopped with `timeout -s TERM 30s`. Hardware
+  decode was confirmed with `RSMPV_RENDER_DEBUG=1` (`GPU dmabuf active (1200x674, hwdec=vaapi)`).
+  Dropped frames are libmpv's `frame-drop-count` from the final `RSMPV_RENDER_STATS=1` log line;
+  `decoder-frame-drop-count` was 0 in every run. All rsmpv drops occurred during initial window
+  map/resize before the first 2 s stats tick — the counter stayed flat afterwards (11 on 1080p;
+  26–31 on 4K).
+- **mpv** was `mpv --no-config --hwdec=auto --input-ipc-server=... clip` (default `gpu-next` VO
+  and OSC), measured with GNU `time -v`; `frame-drop-count` and `decoder-frame-drop-count` were
+  queried over IPC at 29 s (`decoder-frame-drop-count` was 0 in every run, and `hwdec-current`
+  was `vaapi`).
+- **VLC** was `flatpak run --command=cvlc org.videolan.VLC -I rc --no-video-title-show
+  --avcodec-hw=vaapi --no-osd clip`; VLC's log confirmed `Using Intel iHD driver ... for hardware
+  decoding`. Because `flatpak run` wraps VLC in `bwrap`, CPU time and `VmHWM` were sampled from
+  the real `vlc.bin` `/proc` entry instead of GNU time, using the same CPU-time/wall-clock and peak
+  RSS definitions. Its rc `stats` command at 29 s reported 0–3 `frames lost`. The window was
+  focused/floated/resized at 3 s once playback was under way; preliminary runs that did this
+  immediately as the XWayland window mapped saw sporadic frame-loss spikes, while delaying window
+  setup produced consistent runs.
+
 ## Usage
 
 ```bash
@@ -171,8 +224,9 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
   for every video frame. UI glass panels use translucent fills and subtle shadows rather than
   backdrop blur, keeping the dark warm-amber look cheap to composite over video.
 - Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path and
-  fallback reasons, `RSMPV_RENDER_STATS=1` prints push/draw/backpressure/fence counters every two
-  seconds (`fence_ok` exported fences, `finish` `glFinish` fallbacks), `RSMPV_NO_DMABUF=1` forces
+  fallback reasons, `RSMPV_RENDER_STATS=1` prints push/draw/backpressure/fence counters plus mpv
+  `drop` (`frame-drop-count`) and `dec_drop` (`decoder-frame-drop-count`) every two seconds
+  (`fence_ok` exported fences, `finish` `glFinish` fallbacks), `RSMPV_NO_DMABUF=1` forces
   GPU readback, `RSMPV_NO_FENCE=1` forces the legacy `glFinish` sync path, and
   `RSMPV_SOFTWARE_RENDER=1` forces the software renderer.
 - Native Wayland subsurface / mpv Vulkan output: Rune's pinned revision exposes `NativeView` for
