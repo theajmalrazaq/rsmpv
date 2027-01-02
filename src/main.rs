@@ -5419,12 +5419,8 @@ fn cover(s: &State, loading: bool) -> El {
         .size(80.0, 80.0)
         .center()
         .radius(40.0)
-        .fill(black(0.38))
-        .hover(black(0.28))
-        .press(black(0.55))
-        .border(1.0, white(0.16))
-        .shadow(10.0, 26.0, black(0.45))
-        .child(icon(&icons::PLAY_SOLID, 30.0).color(white(0.92)))
+        .fill(Color::TRANSPARENT)
+        .child(icon(&icons::PLAY_SOLID, 40.0).color(white(0.95)))
         .on_press(|s: &mut State| s.toggle_play());
 
     let loading_button = el()
