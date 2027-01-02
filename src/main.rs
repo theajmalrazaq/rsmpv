@@ -2773,8 +2773,9 @@ fn state() -> State {
         let _ = init.set_option("osc", false);
         let _ = init.set_option("osd-level", 0i64);
         let _ = init.set_option("hwdec", "auto-safe");
-        // Render into 8-bit RGBA FBOs directly (our dmabuf/readback targets are RGBA8).
-        let _ = init.set_option("fbo-format", "rgba8");
+        // Do not set `fbo-format`: with the render API, the target format comes from
+        // `mpv_opengl_fbo.internal_format` (GL_RGBA8 here). Forcing `fbo-format=rgba8` makes
+        // mpv's GPU pipeline crush dark tones and shift shadows toward green.
         let _ = init.set_option("keep-open", "yes");
         let _ = init.set_option("audio-client-name", "Rune MPV");
         let _ = init.set_option("title", "Rune MPV");
