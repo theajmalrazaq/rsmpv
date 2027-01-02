@@ -3422,11 +3422,6 @@ fn top_bar(s: &State) -> El {
         .gradient(black(0.82), black(0.0))
         .on_press(|_s: &mut State| {})
         .child(
-            glass_circle("open-top", &icons::ARROW_LEFT, 19.0, "Open a media file")
-                .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx)),
-        )
-        .child(el().size(1.0, 32.0).fill(white(0.16)))
-        .child(
             col()
                 .key("title-block")
                 .grow(1.0)
