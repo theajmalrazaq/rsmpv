@@ -1,6 +1,25 @@
-# rsmpv
+<p align="center">
+  <img src="packaging/rsmpv.svg" width="120" height="120" alt="rsmpv icon">
+</p>
 
-A native desktop video player written in Rust. **mpv** (`libmpv`) does the heavy lifting — demuxing,
+<h1 align="center">rsmpv</h1>
+
+<p align="center">
+  A native desktop video player built in Rust on <strong>mpv</strong> (<code>libmpv</code>) and the <strong>Rune</strong> UI.
+</p>
+
+<p align="center">
+  <a href="#install-prebuilt-from-github-actions">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.png" alt="rsmpv playing a video with overlay playback controls" width="900">
+</p>
+
+**mpv** (`libmpv`) does the heavy lifting — demuxing,
 decoding, audio output, subtitles, seeking and timing — while **Rune** draws the entire GPU-rendered
 interface and delivers input.
 
@@ -97,15 +116,30 @@ cargo run --features dev-tools -- --scene playing --snap out.png
 ## Performance
 
 rsmpv is not faster than mpv: mpv/libmpv does the playback underneath, and rsmpv adds a Rune
-interface on top. On the same files, with hardware decoding enabled for every player, it uses a
-few percentage points more CPU and roughly 45–47 MiB more peak memory than plain mpv; VLC is
-leaner still on both clips. These are the measured numbers, not a claim that a Rust frontend beats
-C/mpv.
+interface on top. On the same files, with hardware decoding enabled for every player, the current
+build uses roughly 3 percentage points more CPU and about 32 MiB more peak memory than plain mpv;
+VLC is leaner still on both clips. These are the measured numbers, not a claim that a Rust frontend
+beats C/mpv.
 
-Test setup: Intel UHD Graphics 620 (VAAPI / Intel iHD), 8 logical CPUs, 1920×1080 @ 60 Hz display,
-Hyprland 0.57.2 on Wayland, PipeWire audio. All three players showed a 960×620 floating window on
-that display and played the same clip for 30 s, three runs each (numbers are means of three).
-Two test clips were used, both 30.03 s, 23.976 fps H.264 + AAC:
+Relative to the previous build (`3d709f7`), the current changes reduce CPU time by about 13–19%
+and peak memory by 10–12 MiB, and roughly halve startup dropped frames. The main improvements are:
+
+- The hover-preview engine (a second libmpv instance plus software renderer) is created lazily on
+  the first preview request instead of at startup.
+- The overlay UI polls at 4 Hz and metadata refreshes every 2 s while playing (down from 10 Hz and
+  1 s); video frames still wake and present the surface directly.
+- The embedded mpv ignores user configs and disables built-in scripts it does not use (keeping
+  `ytdl_hook` for streaming URLs).
+- Render targets wait 150 ms for resize to settle instead of rebuilding dmabufs for every
+  intermediate size during initial map/resize; paused playback still re-renders the existing frame
+  into the new targets.
+
+Test setup: Intel UHD Graphics 620 (VAAPI / Intel iHD), 8 logical CPUs, PipeWire audio, and a
+throwaway headless Sway 1.12 Wayland session (`WLR_BACKENDS=headless`) at 1920×1080 with scale
+1.25 (1536×864 logical). No input devices were attached, so phantom touchpad input on this laptop
+could not perturb the pointer or windowing. All players rendered a 960×620 floating window and
+played the same clip for 30 s, three runs each (numbers are means of three). Two test clips were
+used, both 30.03 s, 23.976 fps H.264 + AAC:
 
 - **1080p**: 1920×1080, ~9.1 Mbps.
 - **4K**: 3840×2160, ~22.6 Mbps — the same 1080p clip upscaled with `ffmpeg
@@ -115,37 +149,40 @@ Two test clips were used, both 30.03 s, 23.976 fps H.264 + AAC:
 
 | Clip | Player | CPU (% of one core, mean) | Peak RSS (MiB) | Dropped / lost frames (mean) |
 | --- | --- | ---: | ---: | ---: |
-| 1080p | **rsmpv** | 25.3% | 250.1 | 11.0 |
-| 1080p | mpv 0.42.0 | 20.3% | 203.7 | 0.3 (0–1) |
-| 1080p | VLC 3.0.24 (Flathub) | 15.7% | 141.4 | 0.0 (0–0) |
-| 4K upscale | **rsmpv** | 29.0% | 288.8 | 29.3 (26–31) |
-| 4K upscale | mpv 0.42.0 | 21.3% | 245.6 | 2.0 (0–6) |
-| 4K upscale | VLC 3.0.24 (Flathub) | 18.3% | 198.2 | 2.0 (1–3) |
+| 1080p | rsmpv before (`3d709f7`) | 10.0% | 247.8 | 5.3 (5–6) |
+| 1080p | **rsmpv current** | **8.7%** | **236.2** | **2.0 (2–2)** |
+| 1080p | mpv 0.42.0 | 6.0% | 203.6 | 0.0 (0–0) |
+| 1080p | VLC 3.0.24 (Flathub) | 4.3% | 139.5 | 0.0 (0–0) |
+| 4K upscale | rsmpv before (`3d709f7`) | 12.0% | 287.5 | 10.3 (6–15) |
+| 4K upscale | **rsmpv current** | **9.7%** | **277.0** | **4.7 (4–5)** |
+| 4K upscale | mpv 0.42.0 | 7.0% | 245.1 | 0.0 (0–0) |
+| 4K upscale | VLC 3.0.24 (Flathub) | 5.0% | 197.9 | 0.0 (0–0) |
 
 CPU is the time-averaged process CPU (user + system) as a percentage of one core, so it stays
 below 100% because VAAPI decoding runs on the GPU and the CPU mainly handles UI, compositing and
-audio. Peak RSS is the process high-water mark from GNU `time -v` (1.9, built locally because GNU
-time was not preinstalled) for rsmpv and mpv:
+audio. Peak RSS is the process high-water mark from GNU `time -v` (1.9) or `/proc` with the same
+definition:
 
-- **rsmpv** was the GitHub Actions release artifact at commit `fbaef0b`, installed with
-  `install.sh`, run with a fresh `XDG_STATE_HOME` and stopped with `timeout -s TERM 30s`. Hardware
+- **rsmpv** used release builds (`cargo build --release --locked`) of `3d709f7` and the current
+  working tree, run with a fresh `XDG_STATE_HOME` and stopped with `timeout -s TERM 30s`. Hardware
   decode was confirmed with `RSMPV_RENDER_DEBUG=1` (`GPU dmabuf active (1200x674, hwdec=vaapi)`).
   Dropped frames are libmpv's `frame-drop-count` from the final `RSMPV_RENDER_STATS=1` log line;
-  `decoder-frame-drop-count` was 0 in every run. All rsmpv drops occurred during initial window
-  map/resize before the first 2 s stats tick — the counter stayed flat afterwards (11 on 1080p;
-  26–31 on 4K).
-- **mpv** was `mpv --no-config --hwdec=auto --input-ipc-server=... clip` (default `gpu-next` VO
-  and OSC), measured with GNU `time -v`; `frame-drop-count` and `decoder-frame-drop-count` were
-  queried over IPC at 29 s (`decoder-frame-drop-count` was 0 in every run, and `hwdec-current`
-  was `vaapi`).
+  `decoder-frame-drop-count` was 0 in every run. The drop counter was constant across all 2 s stats
+  ticks in every run — all drops occurred during initial window map/resize before the first tick.
+- **mpv** was `mpv --no-config --hwdec=auto --vo=gpu-next --gpu-context=wayland
+  --keepaspect-window=no --force-window=yes --idle=yes --input-ipc-server=... clip`, measured with
+  GNU `time -v`. `--keepaspect-window=no` keeps its window at 960×620 with letterboxing instead of
+  shrinking it to 960×540. `frame-drop-count` and `decoder-frame-drop-count` were queried over IPC
+  at 29 s (`decoder-frame-drop-count` was 0 in every run, `hwdec-current` was `vaapi`, and
+  `frame-drop-count` was 0 in every run). Its window was focused/floated/resized at 3 s once
+  playback was under way; doing that during initial map caused sporadic frame-drop spikes.
 - **VLC** was `flatpak run --command=cvlc org.videolan.VLC -I rc --no-video-title-show
-  --avcodec-hw=vaapi --no-osd clip`; VLC's log confirmed `Using Intel iHD driver ... for hardware
+  --avcodec-hw=vaapi --no-osd clip` (through Sway's headless XWayland, since the flatpak only has
+  the X11 socket permission); VLC's log confirmed `Using Intel iHD driver ... for hardware
   decoding`. Because `flatpak run` wraps VLC in `bwrap`, CPU time and `VmHWM` were sampled from
   the real `vlc.bin` `/proc` entry instead of GNU time, using the same CPU-time/wall-clock and peak
-  RSS definitions. Its rc `stats` command at 29 s reported 0–3 `frames lost`. The window was
-  focused/floated/resized at 3 s once playback was under way; preliminary runs that did this
-  immediately as the XWayland window mapped saw sporadic frame-loss spikes, while delaying window
-  setup produced consistent runs.
+  RSS definitions. Its rc `stats` command at 29 s reported 0 `frames lost` in every run, and its
+  window was focused/floated/resized at 3 s as well.
 
 ## Usage
 
@@ -220,7 +257,7 @@ rsmpv a.mp4 b.mkv ~/Videos    # build a queue from files and folders
 - The render worker caches video dimensions and reads the physical window size / fit mode from
   atomics published by the UI thread, so it does not call back into mpv on every frame. Pushed
   video frames wake Rune's `NativeSurface` and present directly; `poll` only refreshes the overlay
-  UI (clock/scrub bar at 10 Hz, full mpv metadata/tracks at 1 Hz), so the view tree is not rebuilt
+  UI (clock/scrub bar at 4 Hz, full mpv metadata/tracks at 2 s), so the view tree is not rebuilt
   for every video frame. UI glass panels use translucent fills and subtle shadows rather than
   backdrop blur, keeping the dark warm-amber look cheap to composite over video.
 - Diagnostic environment switches: `RSMPV_RENDER_DEBUG=1` logs the selected render path and
