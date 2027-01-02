@@ -2,20 +2,20 @@
 
 use super::*;
 
-pub(crate) fn backdrop(key: &str, accent: Color, warm: bool) -> El {
-    let (base, glow_a, glow_b, radius_a, radius_b) = if warm {
+pub(crate) fn backdrop(key: &str, accent: Color, cover: bool) -> El {
+    let (base, glow_a, glow_b, radius_a, radius_b) = if cover {
         (
-            Color::srgb(0x0b0809),
-            Color::srgb(0xd0874a).alpha(0.50),
-            Color::srgb(0x3a49c8).alpha(0.32),
+            Color::srgb(0x070b13),
+            brand_deep().alpha(0.55),
+            brand().alpha(0.24),
             560.0,
             600.0,
         )
     } else {
         (
-            Color::srgb(0x07080d),
+            Color::srgb(0x060a12),
             accent.alpha(0.42),
-            Color::srgb(0xc17a3a).alpha(0.26),
+            brand_deep().alpha(0.32),
             620.0,
             520.0,
         )
@@ -343,16 +343,16 @@ pub(crate) fn cover(s: &State, loading: bool) -> El {
             ],
         )
         .child(
-            el().key("cover-warm")
+            el().key("cover-glow")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .fill(Color::TRANSPARENT)
                 .radial_gradient(
                     [0.18, 0.86],
                     760.0,
                     [
-                        (0.0, Color::srgb(0xc7773a).alpha(0.14)),
-                        (0.55, Color::srgb(0xc7773a).alpha(0.05)),
-                        (1.0, Color::srgb(0xc7773a).alpha(0.0)),
+                        (0.0, brand().alpha(0.16)),
+                        (0.55, brand().alpha(0.05)),
+                        (1.0, brand().alpha(0.0)),
                     ],
                 ),
         );
@@ -377,14 +377,14 @@ pub(crate) fn audio_stage(_s: &State, accent: Color) -> El {
             el().key("audio-art")
                 .size(210.0, 210.0)
                 .radius(34.0)
-                .fill(Color::srgb(0x17130f))
+                .fill(Color::srgb(0x0b1220))
                 .radial_gradient(
                     [0.30, 0.25],
                     180.0,
                     [
-                        (0.0, Color::srgb(0xd99455).alpha(0.85)),
-                        (0.45, Color::srgb(0x6b3d2a).alpha(0.75)),
-                        (1.0, Color::srgb(0x0b0a0c).alpha(0.95)),
+                        (0.0, accent.alpha(0.85)),
+                        (0.45, brand_deep().alpha(0.78)),
+                        (1.0, Color::srgb(0x070a12).alpha(0.95)),
                     ],
                 )
                 .center()
@@ -393,7 +393,6 @@ pub(crate) fn audio_stage(_s: &State, accent: Color) -> El {
                 .child(icon(&icons::MUSIC, 78.0).color(Color::WHITE)),
         );
 
-    let _ = accent;
     backdrop("audio-bg", accent, true).child(art)
 }
 
@@ -418,11 +417,7 @@ pub(crate) fn toast(msg: &str) -> El {
         || msg.starts_with("Saved")
         || msg.starts_with("Shuffle on")
         || msg.starts_with("Repeat playlist on");
-    let tint = if positive {
-        Color::srgb(0xd9a066)
-    } else {
-        ERROR_RED
-    };
+    let tint = if positive { brand() } else { ERROR_RED };
     row()
         .key("toast-wrap")
         .pin(Some(0.0), Some(122.0), Some(0.0), None)
@@ -448,7 +443,7 @@ pub(crate) fn toast(msg: &str) -> El {
 // ---------------------------------------------------------------------------------------------
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let accent = ember();
+    let accent = brand();
     let fullscreen = cx.is_full_screen();
     let (vw, vh) = cx.window_size();
     let scale = cx.env().scale;

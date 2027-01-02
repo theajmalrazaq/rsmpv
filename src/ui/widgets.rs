@@ -474,7 +474,7 @@ pub(crate) fn hover_preview(s: &State, vw: f32) -> Option<El> {
         .w_full()
         .h(HOVER_IMAGE_H)
         .corners([15.0, 15.0, 0.0, 0.0])
-        .fill(Color::srgb(0x08090d));
+        .fill(Color::srgb(0x0a101a));
     if ready {
         image = image.native_surface(&s.thumb_surface, SurfaceFit::Fill);
     } else {

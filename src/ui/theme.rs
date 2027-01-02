@@ -22,18 +22,19 @@ pub(crate) const HOVER_IMAGE_H: f32 = 137.0;
 pub(crate) const HOVER_FOOTER_H: f32 = 46.0;
 pub(crate) const PANEL_RADIUS: f32 = 22.0;
 pub(crate) const PANEL_RIGHT: f32 = 26.0;
+pub(crate) const PANEL_TOP: f32 = 104.0;
 pub(crate) const PANEL_BOTTOM: f32 = 158.0;
 
 pub(crate) const APP_BG: Color = Color {
-    r: 0.02,
-    g: 0.022,
-    b: 0.028,
+    r: 0.027,
+    g: 0.039,
+    b: 0.063,
     a: 1.0,
 };
 pub(crate) const DARK_INK: Color = Color {
-    r: 0.035,
-    g: 0.04,
-    b: 0.055,
+    r: 0.016,
+    g: 0.016,
+    b: 0.016,
     a: 1.0,
 };
 pub(crate) const ERROR_RED: Color = Color {
@@ -67,10 +68,15 @@ pub(crate) fn black(a: f32) -> Color {
 }
 
 pub(crate) fn glass() -> Color {
-    Color::srgb(0x111218).alpha(0.88)
+    Color::srgb(0x0d1420).alpha(0.90)
 }
 
-/// Warm "ember" accent used for the ambient glows, active toggles and artwork tiles.
-pub(crate) fn ember() -> Color {
-    Color::srgb(0xe5a25e)
+/// Octoplay icon blue used for active toggles, chips and artwork tiles.
+pub(crate) fn brand() -> Color {
+    Color::srgb(0xadd0ff)
+}
+
+/// Deep Octokit/Octodroid blue used for ambient glows and gradient accents.
+pub(crate) fn brand_deep() -> Color {
+    Color::srgb(0x3a76d8)
 }

@@ -36,11 +36,13 @@ API. The active path is shown in the Settings panel.
 
 ## Features
 
-- Full-window player with a dark, cinematic overlay UI (glass top/bottom scrims, glass popover panels).
+- Full-window player with a dark, blue-accented overlay UI matching the Octoplay icon (glass
+  top/bottom scrims, glass popover panels).
 - Playback controls: play/pause, ±10 s skip, scrub bar with drag-to-seek, volume slider and mute, loop.
 - **Playlist / queue**: pass several files or folders on the command line or drop multiple
   files/folders onto the window; folders are expanded recursively into sorted media files. Use the
-  top-bar playlist button to open the queue and click any item to jump, `N` / `B` for next/previous,
+  top-bar playlist button to open the queue panel next to the icon and click any item to jump,
+  `N` / `B` for next/previous,
   and let playback auto-advance when a file ends. Toggle **Shuffle** (`X`) and **Repeat playlist**
   (`R`); `L` still loops the current file.
 - **Resume playback & recent files**: playback positions and the recent list are saved to
@@ -67,7 +69,7 @@ API. The active path is shown in the Settings panel.
 - Drag and drop one or many files/folders (or a URL copied as a link and pasted via `U`) to play
   them; native open-file dialog (`O` / `Ctrl+O`).
 - Audio-only files get an ambient artwork stage. Paused playback shows a cinematic cover over the
-  paused frame with title, metadata and a resume button; loading shows a warm cover with
+  paused frame with title, metadata and a resume button; loading shows a blue-tinted cover with
   "Starting playback".
 - `Ends at HH:MM` hint computed from the remaining playback time.
 
@@ -260,7 +262,7 @@ octoplay a.mp4 b.mkv ~/Videos    # build a queue from files and folders
   video frames wake Rune's `NativeSurface` and present directly; `poll` only refreshes the overlay
   UI (clock/scrub bar at 4 Hz, full mpv metadata/tracks at 2 s), so the view tree is not rebuilt
   for every video frame. UI glass panels use translucent fills and subtle shadows rather than
-  backdrop blur, keeping the dark warm-amber look cheap to composite over video.
+  backdrop blur, keeping the dark blue-and-white Octoplay palette cheap to composite over video.
 - Diagnostic environment switches: `OCTOPLAY_RENDER_DEBUG=1` logs the selected render path and
   fallback reasons, `OCTOPLAY_RENDER_STATS=1` prints push/draw/backpressure/fence counters plus mpv
   `drop` (`frame-drop-count`) and `dec_drop` (`decoder-frame-drop-count`) every two seconds

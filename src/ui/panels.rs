@@ -2,10 +2,15 @@
 
 use super::*;
 
-pub(crate) fn panel_shell(key: &str, width: f32) -> El {
-    col()
+#[derive(Clone, Copy)]
+pub(crate) enum PanelAnchor {
+    Top,
+    Bottom,
+}
+
+pub(crate) fn panel_shell(key: &str, width: f32, anchor: PanelAnchor) -> El {
+    let shell = col()
         .key(key)
-        .pin(None, None, Some(PANEL_RIGHT), Some(PANEL_BOTTOM))
         .w(width)
         .gap(6.0)
         .px(18.0)
@@ -15,7 +20,11 @@ pub(crate) fn panel_shell(key: &str, width: f32) -> El {
         .fill(glass())
         .border(1.0, white(0.10))
         .shadow(14.0, 30.0, black(0.48))
-        .on_press(|_s: &mut State| {})
+        .on_press(|_s: &mut State| {});
+    match anchor {
+        PanelAnchor::Top => shell.pin(None, Some(PANEL_TOP), Some(PANEL_RIGHT), None),
+        PanelAnchor::Bottom => shell.pin(None, None, Some(PANEL_RIGHT), Some(PANEL_BOTTOM)),
+    }
 }
 
 pub(crate) fn close_btn() -> El {
@@ -92,7 +101,7 @@ pub(crate) fn speed_panel(s: &State) -> El {
         "Faster than normal"
     };
 
-    panel_shell("speed-panel", PANEL_W_SPEED)
+    panel_shell("speed-panel", PANEL_W_SPEED, PanelAnchor::Bottom)
         .child(panel_header("Playback speed"))
         .child(
             col()
@@ -115,7 +124,7 @@ pub(crate) fn toggle_switch(on: bool, accent: Color) -> El {
     let knob = el()
         .size(15.0, 15.0)
         .radius(7.5)
-        .fill(Color::WHITE)
+        .fill(if on { DARK_INK } else { Color::WHITE })
         .shadow(0.0, 3.0, black(0.35));
     let mut tr = row()
         .size(38.0, 22.0)
@@ -350,7 +359,7 @@ pub(crate) fn audio_panel(s: &State, accent: Color) -> El {
         .child(style_row)
         .child(upload_row);
 
-    panel_shell("audio-panel", PANEL_W_AUDIO)
+    panel_shell("audio-panel", PANEL_W_AUDIO, PanelAnchor::Bottom)
         .child(panel_header("Audio and subtitles"))
         .child(
             row()
@@ -438,14 +447,14 @@ pub(crate) fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
         .child(
             el().size(44.0, 44.0)
                 .radius(11.0)
-                .fill(Color::srgb(0x151a2c))
+                .fill(Color::srgb(0x0c1420))
                 .radial_gradient(
                     [0.28, 0.22],
                     44.0,
                     [
                         (0.0, accent.alpha(0.95)),
-                        (0.55, Color::srgb(0x3d2f78).alpha(0.9)),
-                        (1.0, Color::srgb(0x0d0e15).alpha(0.0)),
+                        (0.55, brand_deep().alpha(0.9)),
+                        (1.0, Color::srgb(0x070a12).alpha(0.0)),
                     ],
                 )
                 .center()
@@ -548,7 +557,7 @@ pub(crate) fn settings_panel(s: &State, accent: Color, fullscreen: bool) -> El {
     )
     .on_press(|s: &mut State, tx: &mut Tx| open_dialog(s, tx));
 
-    panel_shell("settings-panel", PANEL_W_SETTINGS)
+    panel_shell("settings-panel", PANEL_W_SETTINGS, PanelAnchor::Bottom)
         .child(panel_header("Settings"))
         .child(profile)
         .child(quality)
@@ -625,7 +634,7 @@ pub(crate) fn chapters_panel(s: &State, accent: Color) -> El {
         list = list.child(row);
     }
     let list_h = (s.chapters.len() as f32 * 50.0).clamp(64.0, 300.0);
-    panel_shell("chapters-panel", PANEL_W_CHAPTERS)
+    panel_shell("chapters-panel", PANEL_W_CHAPTERS, PanelAnchor::Bottom)
         .child(panel_header("Chapters"))
         .child(
             text(format!(
@@ -774,7 +783,7 @@ pub(crate) fn playlist_panel(s: &State, accent: Color) -> El {
             s.playlist.len()
         )
     };
-    panel_shell("playlist-panel", PANEL_W_PLAYLIST)
+    panel_shell("playlist-panel", PANEL_W_PLAYLIST, PanelAnchor::Top)
         .child(panel_header("Playlist"))
         .child(
             text(format!("{position} · click to play · N next · B previous"))
@@ -894,7 +903,7 @@ pub(crate) fn shortcuts_panel(accent: Color) -> El {
                 ),
         );
 
-    panel_shell("shortcuts-panel", PANEL_W_SHORTCUTS)
+    panel_shell("shortcuts-panel", PANEL_W_SHORTCUTS, PanelAnchor::Top)
         .child(panel_header("Keyboard shortcuts"))
         .child(
             text("Press ? anytime to toggle this panel · Esc to close")
